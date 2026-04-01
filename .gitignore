@@ -1,0 +1,8 @@
+bin/
+*.sln
+GEMINI.md
+portol.md
+
+.DS_Store
+
+obj/
