@@ -39,7 +39,6 @@ public class Session
 
     public void SendPacket(Action<BinaryWriter> writerAction)
     {
-        // 1. 从池里租借 1KB 缓冲区（足够绝大多数非帧数据包）
         byte[] buffer = ArrayPool<byte>.Shared.Rent(1024);
         
         try
@@ -49,12 +48,12 @@ public class Session
 
 
             writerAction.Invoke(writer);
-
-            // 5. 获取实际写入的字节总长度
+            
             int totalLength = (int)ms.Position;
 
-            // 6. 构造 ArraySegment 并发送
-            // KCP 底层会把这块数据拷贝到发送队列，所以我们发完就能还 buffer
+            // string hex = BitConverter.ToString(buffer, 0, totalLength);
+            // Console.WriteLine($"[HEX OUT] {hex}");
+
             var segment = new ArraySegment<byte>(buffer, 0, totalLength);
             Network.KcpListener.Instance.Server.Send(this.ConnId, segment, kcp2k.KcpChannel.Reliable);
         }
@@ -64,7 +63,7 @@ public class Session
         }
         finally
         {
-            // 7. 归还缓冲区，防止内存泄漏
+            // 归还缓冲区
             ArrayPool<byte>.Shared.Return(buffer);
         }
     }

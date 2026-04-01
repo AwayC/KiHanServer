@@ -12,9 +12,8 @@ public class KcpListener
     public Action<int>? OnDisconnectedAction;
     public Action<int, BinaryReader>? OnDataAction;
 
-    public void Start(ushort port)
+    KcpListener()
     {
-        // 显式绑定具名方法，不使用 Lambda
         Server = new KcpServer(
             OnKcpConnected,
             OnKcpData,
@@ -22,6 +21,17 @@ public class KcpListener
             OnKcpError,
             NetworkConfig.GetDefault()
         );
+    }
+
+    public void Start(ushort port)
+    {
+        // 显式绑定具名方法，不使用 Lambda
+        if(Server == null)
+        {
+            Console.WriteLine("[Net] Failed to create KCP Server.");
+            return;
+        }
+        
         Server.Start(port);
         Console.WriteLine($"[Net] KCP Server listening on {port}");
     }

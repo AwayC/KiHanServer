@@ -9,15 +9,16 @@ public class NarutoServer
     private readonly ushort _port;
     private bool _running;
 
-    public NarutoServer(ushort port) => _port = port;
-
-    public void Start()
+    public NarutoServer(ushort port)
     {
-        // 1. 显式绑定各模块回调 (具名方法引用)
+        _port = port;
         SessionManager.Instance.Bind(KcpListener.Instance);
         RoomManager.Instance.Bind(SessionManager.Instance);
 
-        // 2. 启动网络
+    }
+
+    public void Start()
+    {
         KcpListener.Instance.Start(_port);
 
         _running = true;
@@ -34,21 +35,20 @@ public class NarutoServer
         {
             long now = sw.ElapsedMilliseconds;
 
-            // --- 优先处理逻辑帧 (66ms) ---
+            // 优先逻辑帧 (66ms)
             if (now - lastFrame >= 66)
             {
                 RoomManager.Instance.UpdateAllRooms();
                 lastFrame = now;
             }
 
-            // --- 物理层 Tick (10ms) ---
+            // --- 物理层 KCP(10ms) ---
             if (now - lastKcp >= 10)
             {
                 KcpListener.Instance.Server?.Tick();
                 lastKcp = now;
             }
 
-            // 保持高精度响应
             Thread.Sleep(1);
         }
     }
