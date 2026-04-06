@@ -34,6 +34,10 @@ public class SessionManager
         if (_sessions.TryRemove(connId, out Session? ss))
         {
             EventCenter.Emit("logout", ss);
+            if(ss.Uid != 0)
+            {
+                _uid2Session.TryRemove(ss.Uid, out _);
+            }
             Console.WriteLine($"[SSMGR] Session {connId} removed.");
         }
     }

@@ -51,23 +51,35 @@ public class Room
     {
         if(CurrPlayers == 0) return (byte)1;
         
-        if(Players[0] == 1) return (byte)2;
+        if(PlayerMap[Players[0]].GameId == 1) return (byte)2;
         return (byte)1;
     }
 
     public void PushInput(Session ss, byte[] data)
     {
         // 校验
-        if(data.Length != InputFrame.RawDataLength) return ;
-        if(ss.State != Session.SessionState.Gaming) return ;
-        if(ss.RoomId != this.Id) return ;
+        if(data.Length != InputFrame.RawDataLength)
+        {
+            Console.WriteLine($"[Room] Invalid input length");
+            return ; 
+        }
+        if(ss.State != Session.SessionState.Gaming)
+        {
+            Console.WriteLine($"[Room] Session {ss.ConnId} is not in gaming state");
+            return ;    
+        }
+        if(ss.RoomId != this.Id)
+        {
+            Console.WriteLine($"[Room] Session {ss.ConnId} is not in this room");
+            return ; 
+        }
         
         var player = PlayerMap.GetValueOrDefault(ss.Uid);
         if(player == null) return ;
-
+        Console.WriteLine($"[Room] Received input from player {player.Nick}, gameId {player.GameId}");
         byte gameId = player.GameId;
-        if(!CurrentFrame.InputFrames.ContainsKey(gameId)) return ;
-
+        if(CurrentFrame.InputFrames.ContainsKey(gameId)) return ; // 已经有输入了, 本帧只接受一次输入
+        Console.WriteLine($"[Room] inputFrame: {BitConverter.ToString(data)}");
         CurrentFrame.InputFrames[gameId] = data;
     }
 
@@ -77,6 +89,7 @@ public class Room
 
         try
         {
+            Console.WriteLine($"[Room] Tick Room {Id}, Frame {CurrentFrame.FrameId}");
             int totalLength = CurrentFrame.Serialize(sharedBuffer);
             var segment = new ArraySegment<byte>(sharedBuffer, 0, totalLength);
 

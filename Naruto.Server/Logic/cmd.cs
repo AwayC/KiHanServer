@@ -24,7 +24,7 @@ public enum ServerOpCode : byte
     PlayerListResp = 2, // + [1:ErrCode][userInfo]
     GameFrameUpdate = 3, // + [GameFrame]
     GameStartNtf = 4, // + [4:roomId]
-    GameOveNtf = 5, // + [1:roomId]
+    GameOveNtf = 5, // + [4:roomId]
     PlayerReadyResp = 6, // [1:ErrCode]
     PlayerJoinNtf = 7, // + [4:uid][1:gameId][1:characterId][nick]
     PlayerLeftNtf = 8, // + [4:uid]

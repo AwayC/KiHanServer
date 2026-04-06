@@ -48,6 +48,7 @@ public class RoomManager
 
     private void RoomEnterReq(Session ss, BinaryReader reader)
     {
+        Console.WriteLine("[Logic] EnterRoomReq");
         var sendInvalid = new Action<ErrCode>((ErrCode code) => {
             ss.SendPacket(w => {
                 w.Write((byte)ServerOpCode.RoomEnterResp);
@@ -75,9 +76,11 @@ public class RoomManager
         // [4:uid][4:roomId][1:characterId][nick]
         var uid = reader.ReadInt32();
         int roomId = reader.ReadInt32();
+
+        Console.WriteLine($"[Logic] UID: {uid}, Room ID: {roomId}");
         
         Room room = GetOrCreate(roomId);
-        if (room.Players.Contains(ss.Uid) || room.CurrPlayers >= Room.MaxPlayers)
+        if (room.Players.Contains(uid) || room.CurrPlayers >= Room.MaxPlayers)
         {
             sendInvalid.Invoke(ErrCode.RoomFull);
             Console.WriteLine($"[Logic] Room {roomId} is full, cannot add player");
@@ -85,11 +88,13 @@ public class RoomManager
         }
 
         byte characterId = reader.ReadByte();
-        string nick = reader.ReadString();
+        Console.WriteLine($"[Logic] Character ID: {characterId}");
+        string nick = "player" + uid; // 默认昵称
         byte gameId = room.GetGameId(); // 简单分配 gameId，1 或 2
+        Console.WriteLine($"[Logic] Character ID: {characterId}, Nick: {nick}, Assigned Game ID: {gameId}");
 
-        room.Players.Add(ss.Uid);
-        room.PlayerMap[ss.Uid] = new Player(gameId, characterId, nick);
+        room.Players.Add(uid);
+        room.PlayerMap[uid] = new Player(gameId, characterId, nick);
         room.CurrPlayers ++;
         
 
@@ -118,15 +123,21 @@ public class RoomManager
     private void PlayerFrameInput(Session ss, BinaryReader reader)
     {
         // 校验
-        if (ss.State != Session.SessionState.Gaming) return;
+        if (ss.State != Session.SessionState.Gaming)
+        {
+            Console.WriteLine($"[Logic] Received PlayerFrameInput from UID{ss.Uid} but not in Gaming state");
+            return;
+        }
+
         // 长度不对直接丢掉
-        if(reader.BaseStream.Length - reader.BaseStream.Position != InputFrame.RawDataLength) return;
+        if(reader.BaseStream.Length - reader.BaseStream.Position != InputFrame.DataLength) return;
         
         Room? room = Get(ss.RoomId);
         if (room == null) return;
 
         uint frameId = reader.ReadUInt32();
         if(frameId < room.CurrentFrame.FrameId) return; // 丢弃过时帧
+        Console.WriteLine($"[Logic] Received input for Room {room.Id} from UID{ss.Uid}, FrameId: {frameId}");
 
         byte[] payload = reader.ReadBytes(InputFrame.RawDataLength);
         room.PushInput(ss, payload);
@@ -134,6 +145,7 @@ public class RoomManager
 
     private void HandleSessionClosed(object []args)
     {
+        Console.WriteLine($"[Logic] Handling session closed event, args length: {args.Length}");
         Session ss = (Session)args[0];
 
         int roomId = ss.RoomId;
@@ -240,6 +252,7 @@ public class RoomManager
 
     private void PlayerReadyReq(Session ss, BinaryReader reader)
     {
+        Console.WriteLine($"[Logic] PlayerReadyReq from UID{ss.Uid}");
         Room? room = Get(ss.RoomId);
         if (room == null)
         {
@@ -278,6 +291,41 @@ public class RoomManager
             if(room.State == Room.RoomState.Gaming)
             {
                 room.Tick();
+            } else if(room.State == Room.RoomState.Idle)
+            {
+                if(room.CurrPlayers != Room.MaxPlayers)
+                {
+                    return ;
+                }
+                
+                bool allReady = true;
+                foreach (var uid in room.Players)
+                {
+                    if (!room.PlayerMap[uid].Ready)
+                    {
+                        allReady = false;
+                        break;
+                    }
+                }
+
+                if (allReady)
+                {
+                    room.State = Room.RoomState.Gaming;
+                    for(int i = 0;i < room.Players.Count; i++)
+                    {
+                        var ss = SessionManager.Instance.GetSessionByUid(room.Players[i]);
+                        if(ss == null) continue;
+                        ss.State = Session.SessionState.Gaming;
+                    }
+
+                    Console.WriteLine($"[Logic] Room {room.Id} started the game");
+
+                    BroadcastEvent(room, 0, (w) =>
+                    {
+                        w.Write((byte)ServerOpCode.GameStartNtf);
+                        w.Write((int)room.Id);
+                    });
+                }
             }
         }
     }
