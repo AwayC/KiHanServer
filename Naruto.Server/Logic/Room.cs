@@ -78,7 +78,7 @@ public class Room
         if(player == null) return ;
         Console.WriteLine($"[Room] Received input from player {player.Nick}, gameId {player.GameId}");
         byte gameId = player.GameId;
-        if(CurrentFrame.InputFrames.ContainsKey(gameId)) return ; // 已经有输入了, 本帧只接受一次输入
+        if(CurrentFrame.InputFrames.ContainsKey(gameId)) return ; // 已经有输入，丢弃
         Console.WriteLine($"[Room] inputFrame: {BitConverter.ToString(data)}");
         CurrentFrame.InputFrames[gameId] = data;
     }
