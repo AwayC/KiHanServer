@@ -305,7 +305,7 @@
     - 2004 / 2012 走不可靠、2010 走可靠 (7092 字节分片完整送达)，消息边界保持；2005 (64 帧) 与 2003 下发到达。
     - 服务器断开触发 Disconnected，本端断开不触发；kcp2k 参数符合第四节。
   - Unity 侧 7 个文件 (BattleManager、GameFlow、LockstepManager、LobbyManager、INetworkChannel、KcpNetworkManager、VirtualNetworkManager) 用签名替身编译 0 错误 (`Time.unscaledDeltaTime`、协程、`DefaultExecutionOrder` 等替身只在一次性检查中使用，不提交)。
-- 客户端侧要做: apply 后需 Unity 处理。
+- 客户端侧要做: apply 后需 Unity 处理。**须与 M-014 一起 apply** (本记录漏改了 `GatewayManager`，单独 apply 会编译失败)。
   - 生成 `LockstepClient.cs`、`KcpBattleChannel.cs` 的 .meta；确认 kcp2k 源码 (`Assets/Scripts/3rd/kcp2k`) 已在工程中参与编译。
   - xLua：`LobbyManager` 在生成列表中，新增的 `LastMatch` 只给 C# 用，建议重新 Generate Code。
   - Unity 验证：
