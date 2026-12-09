@@ -181,7 +181,7 @@
   - 新增 `LobbyCmd` 命令号常量、1002 `LogoutReq` / `LogoutRsp`。
   - 1001~1009 全部消息补齐双向编解码。现有方向的编码不变。
 - 验证: `Protocol` 场景 10：`MatchGameNtf` 含 / 不含 `game_udp_addr` 往返，`LoginRsp` (uid > 2^31、UTF-8 昵称、-2202)，CreateRole / MatchGame / MatchStop / GetOnlineCount / GetPlayerData / Logout 往返，命令号与 lobby-api.md 一致。`run_all.sh`：Combat 2 项已知失败，其余通过。
-- 客户端侧要做: 直接 apply。
+- 客户端侧要做: 直接 apply。`MatchGameNtf` 在 xLua 生成列表 (XLuaGenConfig) 中，新增字段 `game_udp_addr` 后重新执行 Generate Code (Lua 目前不读该字段，不重新生成也不影响运行)。
 
 ## M-009 逻辑数据包导出 + 纯 C# 加载器 + data_hash (P2)
 - 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-009.patch
@@ -251,3 +251,66 @@
   - 损坏 1 位、截断、文件头、格式版本、录制帧号不连续都被拒绝。
   - `run_all.sh`：Combat 2 项已知失败，其余通过。
 - 客户端侧要做: 直接 apply；生成 `BattleReplay.cs.meta`。
+
+## M-011 Unity 客户端战斗网络切换到 kcp2k + 不可靠帧协议 (P6)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-011.patch
+- 类型: 客户端网络 (需 Unity 验证)
+- 文件:
+  - 新增 `Assets/Scripts/Managers/Network/Battle/LockstepClient.cs`、`Assets/Scripts/Managers/Network/Battle/KcpBattleChannel.cs` (需在 Unity 生成 .meta)
+  - 修改 `Assets/Scripts/Managers/Network/Battle/BattlePackets.cs`、`BattleProtocol.cs`、`FrameRedundancy.cs`、`LockstepCore.cs`
+  - 修改 `Assets/Scripts/Managers/Network/INetworkChannel.cs`、`KcpNetworkManager.cs`、`VirtualNetworkManager.cs`
+  - 修改 `Assets/Scripts/Managers/LockstepManager.cs`、`Assets/Scripts/Managers/LobbyManager.cs`、`Assets/Scripts/Game/Core/BattleManager.cs`、`Assets/Scripts/Game/GameFlow.cs`
+  - 新增 `Tests/LogicTests/Protocol/ClientScenes.cs`；修改 `Tests/LogicTests/Protocol/Protocol.csproj`、`ProtocolTest.cs`、`.agents/testing.md`
+- 原因: 任务二要求战斗通道改用 kcp2k，控制消息走可靠通道，帧输入 / 确认帧走不可靠通道 + 冗余，消除 KCP 可靠流的队头阻塞。同时把联机客户端逻辑抽成纯 C#，无头客户端与 Unity 用同一份代码，保证节奏与协议行为一致。
+- 行为变化 (逻辑结果不变：同样的确认帧算出同样的状态；变的是网络层)：
+  - 共享层 (纯 C#，无头客户端也用)：
+    - `LockstepClient`：LockstepCore 节奏 + 2004 冗余 (InputSendWindow) + 2005 去重与 ack (ConfirmedFrameReceiver) + 2012/2013 延迟 + 每 30 帧 2014 状态哈希 + 2001/2002/2003/2006/2007/2009/2011 解析回调。
+    - 开局 (2003) 前到达的 2005 丢弃且不确认：不可靠通道可能先于 2003 到达，服务器按 ack 落后重发，开局清空不会丢帧。
+    - 确认帧 RoomFrame 复用，单机回环稳定运行零分配。
+    - 本机非法摇杆值归一化为 255：逻辑上与「无方向」等价，避免服务器按非法包丢弃。
+  - `KcpBattleChannel`：kcp2k KcpClient (`BattleNetConfig.CreateKcpConfig`) + `[CmdID u16 BE][Payload]` 封包，通道按命令号选择。握手 (cookie) 完成前的可靠消息排队，连上后按序发出；不可靠消息丢弃。本端主动断开不触发 Disconnected，超时 (10s) 或对端断开触发。
+  - `LockstepCore` 的待执行确认帧从 SortedList 改为 Dictionary：只按帧号查找，不依赖顺序。.NET 的 SortedList.ContainsKey 每次分配 24 字节。行为与原 LockstepManager 逐事件一致 (场景 8)。
+  - `FramePacket.CopyTo` (写入复用的 RoomFrame)；`ConfirmedFrameReceiver.Accept` 增加以 (包, 下标) 回调的重载。
+  - `BattleEndpoint`：解析 1007 `game_udp_addr` (`ip:port` / `host:port` / `[ipv6]:port`)。为空回退网关 IP + `udp_port`，格式错误回退并告警。
+  - `INetworkChannel` 继承 `IBattleChannel` (新增 `Send(ushort, ArraySegment<byte>)`)。`OnMessageReceived` 改为 `Action<ushort, ArraySegment<byte>>`，payload 只在回调期间有效。
+  - `KcpNetworkManager`：
+    - 改为 kcp2k，直连战斗服，去掉 9 字节网关 UDP 头与后台线程，主线程驱动：`[DefaultExecutionOrder(-1000)]` Update 收包、LateUpdate 发送。
+    - `Connect(host, port)`，进房凭证改由 2001 携带。新事件 `OnDisconnected`。kcp2k 日志接到 Debug (Info 静默)。
+  - `VirtualNetworkManager`：
+    - 说与联机相同的协议：解码 2004 输入包，为新帧合成确认帧 (玩家 2 = 训练场敌人 / 人机，计算时机与原来相同)，以 2005 同步回送，同时确认输入。
+    - 进房回包改为完整序列化：`my_game_id` = 1、room 999。原临时实现只写 err_code，单机 MyGameId 为 0；单机只有联机表情会用到它，无影响。
+  - `LockstepManager`：
+    - 改为 LockstepClient 的 Unity 适配层，Lua 与 BattleManager 用到的公开成员 (OnExecuteFrame、OnGameStart、MyGameId、RoomId、Lineups、OnRoomEntered、OnLineupReceived、OnEmojiReceived、OnPingUpdated、OnServerGameOver、SubmitLineup、SendEmoji、ReportGameOver、ReportPing、TickAlpha、CurrentFrameId、BufferedFrames、StalledSteps、InputDelayFrames、Init、StartGame、StopGame、InjectLocalFrame) 保持。`Lineups` 由字段改为同类型只读属性。
+    - 新增 `EnterRoom(roomId, connId, connKey)`、`StateHashSource`、`OnEnterRoomFailed`、`OnServerGameResult`、`OnDisconnected`、`NotifyDisconnected`、`Client` (统计)。
+    - `OnPingUpdated` 现在由 2013 驱动：本机为自己测得的平滑 RTT，对方取服务器表中的值。
+  - `BattleManager`：
+    - 联机按 `LobbyManager.LastMatch.game_udp_addr` 连接战斗服，设置 `BattleIdentity.DataHash = LogicDataHash.Resolve()` 后进房 (2001 带 conn_id / conn_key / logic_version / data_hash)。
+    - 开战时登记 `StateHashSource`：本帧会话推进过才给哈希。
+  - `LobbyManager`：记住最近一次成功的 1007 (`LastMatch`)。
+  - `GameFlow`：进房失败 (-3005 提示更新)、战斗服断开、服务器结束原因 (对手掉线 / 超时) 给出提示并回大厅；本地对局已结束 (正在结算) 时不打断。
+  - 不再使用 `Assets/Scripts/3rd/Kcp` (KumoKyaku KCP)。未删除，客户端可自行移除。
+- 验证 (`Protocol` 场景 11~15，`run_all.sh`：Combat 2 项已知失败，其余通过)：
+  - 11 单机回环：LockstepClient + 与新 VirtualNetworkManager 相同的本地服务器，对比原 LockstepManager (ReferenceLockstep) + 原虚拟网络。人机输入依赖已执行状态，计算时机不同就会不同。3 个种子 (含 0.2s / 1.5s 卡顿) 逐帧 (所在 Update、帧号、双方输入) 一致，插值进度、停等、积压逐 Update 一致。稳定运行 3000 步分配 0 字节。
+  - 12 联机端到端：两个 LockstepClient + 最小战斗服 (进房校验逻辑身份、阵容 2011 早于 2003、全员准备开局、收齐输入确认、ack 落后 33ms 重发、延迟表、哈希与结果记录)，在 3 组损伤下跑 1200 / 1200 / 900 帧：无损 30±5ms；丢包 0.2、80±30ms、乱序 0.05、重复 0.02；丢包 0.4、120±50ms。
+    - 双方执行的帧与服务器确认帧逐帧一致，输入无丢失。
+    - 2014 每 30 帧上报且双方一致；进房 / 阵容 / 开局 / 2006 结果往返正确；双方都显示本机与对方延迟。
+    - 在 80ms 单程 (RTT 约 170ms) 下 1200 帧用时约 101s：输入延迟 2 帧 (66ms) 覆盖不了往返，客户端停等，表现为慢动作。这是现有客户端设计 (固定输入延迟、不预测)，本记录不改。
+  - 13 细节：
+    - 2001 字段；-3005 不记为进房且不测延迟；2013 本机延迟按回传时间计算。
+    - 开局前的 2005 不确认，开局后重发可收；2004 只带未确认帧并捎带 ackFrame；inputAck 超过本机最新输入 (服务器超时填充) 时只带最新一帧。
+    - 2014 只在 30 的倍数帧上报，哈希不可用时跳过；InjectFrame 拷贝；截断的消息计为非法不抛出。
+  - 14 `game_udp_addr` 解析 11 种写法与回退。
+  - 15 kcp2k 真实回环 (KcpBattleChannel ↔ KcpServer，127.0.0.1)：
+    - 握手前的可靠消息按序补发，不可靠消息丢弃。
+    - 2004 / 2012 走不可靠、2010 走可靠 (7092 字节分片完整送达)，消息边界保持；2005 (64 帧) 与 2003 下发到达。
+    - 服务器断开触发 Disconnected，本端断开不触发；kcp2k 参数符合第四节。
+  - Unity 侧 7 个文件 (BattleManager、GameFlow、LockstepManager、LobbyManager、INetworkChannel、KcpNetworkManager、VirtualNetworkManager) 用签名替身编译 0 错误 (`Time.unscaledDeltaTime`、协程、`DefaultExecutionOrder` 等替身只在一次性检查中使用，不提交)。
+- 客户端侧要做: apply 后需 Unity 处理。
+  - 生成 `LockstepClient.cs`、`KcpBattleChannel.cs` 的 .meta；确认 kcp2k 源码 (`Assets/Scripts/3rd/kcp2k`) 已在工程中参与编译。
+  - xLua：`LobbyManager` 在生成列表中，新增的 `LastMatch` 只给 C# 用，建议重新 Generate Code。
+  - Unity 验证：
+    - 单机训练场 / 人机对战手感与之前一致 (输入延迟 0，本地回环)。
+    - 联机走完 进房 → 选人 → 2011 → 2003 → 对局 → 结算，HUD 显示双方延迟。
+    - 版本不一致时收到 -3005 提示。
+    - 对局中断网 10s 后提示断开。
+  - 注意：kcp2k 在主线程驱动，移动端切到后台超过 10s (Timeout) 会被判掉线。原实现用后台线程收发，后台期间连接不会超时。需要后台保活时另行处理 (如 `Application.runInBackground` 或切后台提示)。
