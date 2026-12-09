@@ -73,3 +73,39 @@
 - 行为变化: 无 (只读逻辑状态)。算法：FNV-1a 64 (offset 14695981039346656037，prime 1099511628211)，整数小端字节输入，FP 取 `RawValue`，字符串为长度 + UTF-16 码元 (null 记长度 -1)，不用 `GetHashCode`。覆盖：`World.FrameId`、`NextEntityId`；对局 `LineupSize / Phase / PhaseTick / Round / RemainingTicks / P1Index / P2Index / RoundResult / EndReason / Result`；按 EntityId 升序的每个角色与生成物：`EntityId / CharacterId / TeamId / InputSlot`、位置与速度 (x / y / z、`VelocityX / Y / Z`、`GravityScale`)、`Hp / maxHp / IsDead`、当前动作 id 与 `ActionSerial`、朝向、动画 key / 已播帧 / 切片步 / 步内帧 / 定格、`Hurt / StunTicks / LieTicks / InvincibleTicks / BanishTicks / IsPhantom`、抓取 / 被抓 / 放逐者 EntityId、技能数 / 查克拉 / 上限 / 释放中技能 / 每个技能 CD 与换段窗口、生成物 id / 寿命 / 回收中 / 主人 / 来源技能、Buff (id / 剩余帧 / 层编号)。
 - 验证: `Session` 场景 1：两个相同的开发角色对打世界 1200 帧逐帧哈希一致；第 200 帧起改变 P1 输入后哈希在第 206 帧分叉；1200 帧出现 1200 个不同值。场景 2：重复计算结果相同；对局阶段帧参与；血量改变最小精度即改变哈希；预热后 1000 次计算托管分配 0 bytes。`run_all.sh`：Combat 2 项已知失败，其余通过。
 - 客户端侧要做: apply 后在 Unity 生成 `BattleStateHash.cs.meta`。哈希只读状态，不影响对局。
+
+## M-005 抽出对局会话 BattleSession，BattleManager 只保留表现 (P1)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-005.patch
+- 类型: 逻辑 (行为不变)
+- 文件:
+  - 新增 `Assets/Scripts/Game/Core/BattleSession.cs` (需在 Unity 生成 .meta)
+  - 修改 `Assets/Scripts/Game/Core/BattleManager.cs`
+  - 修改 `Tests/LogicTests/LogicSources.props`、`Tests/LogicTests/Session/Session.csproj`、`Tests/LogicTests/Session/SessionTest.cs`
+  - 新增 `Tests/LogicTests/Session/ReferenceBattle.cs`
+- 原因: 无头客户端与服务器校验器要用与客户端完全相同的开局与逐帧流程，但 `BattleManager` 是 MonoBehaviour，逻辑与表现混在一起，无法在 Unity 之外编译。
+- 行为变化: 无。逻辑原样移入纯 C# 的 `KiHan.Logic.BattleSession`：
+  - 开局 (`CreateMatch` / `CreateTraining`)：建 `BattleWorld` 与 `SpawnPool`，登记秘卷 Buff；3v3 按 P1 → P2 阵容顺序预建 (生成物实例 + 角色 Buff)；按槽位生成 P1 / P2 (EntityId = 阵营 = 输入槽位 = game_id，出生点 (-2,0,0) / (2,0,0)，2P 朝左)；训练场创建 `TrainingSession`。
+  - 每帧 (`Tick`)：`World.InputLocked = Match.InputLocked` → 训练场 `BeforeTick` → `World.Tick` → 训练场 `AfterTick` → `Match.Tick` → `TakeSwap` 换人 (清生成物、查克拉继承、留场者回出生点) → 结束判定。
+  - 新增 `ComputeStateHash()` (调 M-004)、`WinnerSlot`、`HpOf(slot)`。
+  - 表现通过 `IBattleSessionView` 在原来的位置同步回调：模板预建 → `PreloadActionEffects`，生成 → `SpawnView`，换下 → 注销并销毁视图与对象。`Tick` 返回 `BattleTickEvents` (换人 / 结束 / 训练场瞬移)，`BattleManager` 据此更新本机角色、`RosterVersion`、人机复位、视图对齐，联机 `ReportGameOver`。
+  - `BattleManager` 的公开 API (World / Match / Training / P1 / P2 / 阵容 / LocalSlot / LocalCharacter / RosterVersion / SecretOf / CurrentLoadout 等) 全部保留，改为委托给 `Session`；新增 `Session` 属性。
+  - 唯一可见差异：`SceneManager.InitWorld` 改在建世界之前调用 (它只预载特效、建伤害数字池，与世界无关)；未接入角色的警告日志前缀改为 `[BattleSession]`。
+- 验证: `ReferenceBattle` 把基线 `BattleManager` 的逻辑部分 (LoadBattle / Prewarm / SpawnPlayer / OnBattleTick / TickMatch / SwapFighters / ReplaceFighter) 逐行转写，只去掉表现调用。与 `BattleSession` 喂同一组输入，逐帧比对 `BattleStateHash`，全部一致：
+
+  | 场景 | 结束帧 | 回合 | 换人 | 胜者 | 最终哈希 |
+  |---|---|---|---|---|---|
+  | 3v3 人机对打 | 3004 | 5 | 4 | 1 | d2b844165fa4b275 |
+  | 3v3 随机输入 seed 7 | 10650 | 5 | 4 | 2 | e4a5bd02219952fb |
+  | 3v3 随机输入 seed 20261209 | 8520 | 4 | 3 | 1 | 70ae9d28fb653cda |
+  | 2v3 人机对打 | 1856 | 3 | 2 | 1 | a9967ace63b4f90a |
+  | 1v1 镜像 | 866 | 1 | 0 | 0 (平局) | 8808788b6f95fdd9 |
+
+  - 训练场 (无限血、自动攻击、每 300 帧瞬移) 1200 帧逐帧一致，瞬移事件一致。
+  - 上报结果 (胜者、双方血量) 一致；结束事件只给出一次；表现回调的次数与顺序 (先移除后生成) 正确。
+  - `BattleManager` 无法在 Unity 外运行：用一次性签名替身 (覆盖 GameFlow / LockstepManager / SceneManager / ViewManager 等) 分别编译基线版与新版，两者均 0 错误 0 警告。
+  - `run_all.sh`：Combat 2 项已知失败，其余通过。
+- 客户端侧要做: apply 后需 Unity 处理。
+  - 生成 `BattleSession.cs.meta`。
+  - 若 xLua 生成代码里包含 `BattleManager` 的包装 (XLuaGenConfig 列了该类型)，重新执行 Generate Code。
+  - Unity 验证：训练场、换人 / 换秘卷重开、人机 3v3 换人 (视图对齐、HUD 重新绑定)、联机结算上报。
+  - 客户端 apply 前后用同一黄金回放复核 (P7 录制的回放逐帧哈希不变)。
