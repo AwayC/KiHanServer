@@ -61,3 +61,15 @@
 - 行为变化: 无。`SetInstance` 只在无头环境调用，游戏中注册表仍在首次访问时从资源加载。`DevRoster` 只在测试与服务端开发模式使用：3 个角色 (99001 近战、99002 远程、99003 以 99001 为基础包的重型) + 秘卷 `dev_scroll`，配置为 JSON 文本，走 JsonUtility + DTO.ToRuntime 与 `CharacterFactory.BuildTemplate` 的正式路径。
 - 验证: `Headless` 场景 6：注入后 3 个角色可用；近战模板 17 个动作 / 5 个技能 / 1 个生成物 / 1 个 Buff；重型继承基础包技能与生成物、普攻 1 覆盖为 80；佩戴秘卷后秘卷技能 CD 为 LOGIC_FPS×15 帧且模板不变；两个人机对打 900 帧双方掉血并产生生成物，全程无报错。`run_all.sh`：Combat 2 项已知失败，其余通过。
 - 客户端侧要做: 直接 apply (只加方法，无 Unity 资源变动)。
+
+## M-004 逻辑状态哈希 BattleStateHash (P3)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-004.patch
+- 类型: 逻辑 (行为不变)
+- 文件:
+  - 新增 `Assets/Scripts/Game/Core/BattleStateHash.cs` (需在 Unity 生成 .meta)
+  - 修改 `Tests/LogicTests/LogicSources.props`、`Tests/LogicTests/run_all.sh`、`Tests/LogicTests/run_all.ps1`、`.agents/testing.md`
+  - 新增 `Tests/LogicTests/Session/Session.csproj`、`Tests/LogicTests/Session/SessionTest.cs`
+- 原因: 服务器校验器与客户端逐帧比对逻辑状态 (2014 StateHashReport、回放每帧哈希)；结构性改动 (P1 抽出 BattleSession) 前后要用逐帧哈希证明行为不变，所以先于 P1 落地。`BattleSession.ComputeStateHash()` (M-005) 调用它。
+- 行为变化: 无 (只读逻辑状态)。算法：FNV-1a 64 (offset 14695981039346656037，prime 1099511628211)，整数小端字节输入，FP 取 `RawValue`，字符串为长度 + UTF-16 码元 (null 记长度 -1)，不用 `GetHashCode`。覆盖：`World.FrameId`、`NextEntityId`；对局 `LineupSize / Phase / PhaseTick / Round / RemainingTicks / P1Index / P2Index / RoundResult / EndReason / Result`；按 EntityId 升序的每个角色与生成物：`EntityId / CharacterId / TeamId / InputSlot`、位置与速度 (x / y / z、`VelocityX / Y / Z`、`GravityScale`)、`Hp / maxHp / IsDead`、当前动作 id 与 `ActionSerial`、朝向、动画 key / 已播帧 / 切片步 / 步内帧 / 定格、`Hurt / StunTicks / LieTicks / InvincibleTicks / BanishTicks / IsPhantom`、抓取 / 被抓 / 放逐者 EntityId、技能数 / 查克拉 / 上限 / 释放中技能 / 每个技能 CD 与换段窗口、生成物 id / 寿命 / 回收中 / 主人 / 来源技能、Buff (id / 剩余帧 / 层编号)。
+- 验证: `Session` 场景 1：两个相同的开发角色对打世界 1200 帧逐帧哈希一致；第 200 帧起改变 P1 输入后哈希在第 206 帧分叉；1200 帧出现 1200 个不同值。场景 2：重复计算结果相同；对局阶段帧参与；血量改变最小精度即改变哈希；预热后 1000 次计算托管分配 0 bytes。`run_all.sh`：Combat 2 项已知失败，其余通过。
+- 客户端侧要做: apply 后在 Unity 生成 `BattleStateHash.cs.meta`。哈希只读状态，不影响对局。
