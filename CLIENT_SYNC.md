@@ -25,7 +25,7 @@
 ## 记录
 
 ## M-001 Unity 替身补全：组件生命周期与 JsonUtility (P4)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-001.patch
+- 提交: eec6a7e            - 补丁: CLIENT_SYNC/patches/M-001.patch
 - 类型: 替身与工程
 - 文件:
   - 修改 `Tests/LogicTests/Stubs/UnityStubs.cs`
@@ -35,10 +35,10 @@
 - 原因: 无头客户端与服务器校验器要在没有 Unity 的进程里用 `CharacterFactory` 组装角色 (`new GameObject` + `AddComponent` + `SetActive(true)`，`CharacterObj.Awake()` 调 `SyncInputToAction()`)，并用 `JsonUtility` 解析角色配置；原替身 `AddComponent` / `SetActive` 不存在、`JsonUtility.FromJson` 返回 `default`。
 - 行为变化: 只影响替身 (不进入游戏)。`GameObject` 默认激活、`AddComponent` 返回实例并按 Unity 时机调用 `Awake` / `OnEnable`、`GetComponent` 在所属对象上查找、`Behaviour.enabled` 默认 true、`ScriptableObject.CreateInstance`、`TextAsset(string)`；`JsonUtility.FromJson / FromJsonOverwrite / ToJson` 按 Unity 序列化规则实现 (见 testing.md 二.5.5)；`Debug.Sink` 为宿主可选日志出口；新增 `KiHan.Asset.AssetManager` 替身。
 - 验证: `run_all.sh`：Compile 0 警告 0 错误；新增 `Headless` 全部通过 (生命周期 10 项、JsonUtility 字段规则与 null 规范化、`action_template.json` 经 JsonUtility 加载 8 个动作且 `onLand` 实例化为 Keep)；Combat 仍为基线的 2 项已知失败，其余通过。
-- 客户端侧要做: 直接 apply (`Tests/` 在 `Assets` 之外，不需要 `.meta`)。JsonUtility 替身与 Unity 的一致性在拿到 P2 数据包后由解析校验转储自动复核 (M-005)。
+- 客户端侧要做: 直接 apply (`Tests/` 在 `Assets` 之外，不需要 `.meta`)。JsonUtility 替身与 Unity 的一致性在拿到 P2 数据包后由解析一致性检查 (DTO 转储哈希，M-009) 自动复核。
 
 ## M-002 逻辑层类库工程 KiHan.Logic.csproj，CharacterFactory 纳入无头编译
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-002.patch
+- 提交: c6d58d2            - 补丁: CLIENT_SYNC/patches/M-002.patch
 - 类型: 替身与工程
 - 文件:
   - 新增 `KiHan.Logic.csproj`
@@ -51,7 +51,7 @@
 - 客户端侧要做: 直接 apply。根目录的 `KiHan.Logic.csproj` 不在 `Assets/` 下，Unity 不导入、不需要 `.meta`；Unity 重新生成解决方案时不会包含它，属正常。
 
 ## M-003 注册表注入接口 + 代码构造的开发角色包 (DevRoster)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-003.patch
+- 提交: 5e02342            - 补丁: CLIENT_SYNC/patches/M-003.patch
 - 类型: 数据
 - 文件:
   - 修改 `Assets/Scripts/Config/CharacterRegistry.cs`、`Assets/Scripts/Config/SecretScrollRegistry.cs` (新增 `SetInstance`)
@@ -63,7 +63,7 @@
 - 客户端侧要做: 直接 apply (只加方法，无 Unity 资源变动)。
 
 ## M-004 逻辑状态哈希 BattleStateHash (P3)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-004.patch
+- 提交: 0f4b90b            - 补丁: CLIENT_SYNC/patches/M-004.patch
 - 类型: 逻辑 (行为不变)
 - 文件:
   - 新增 `Assets/Scripts/Game/Core/BattleStateHash.cs` (需在 Unity 生成 .meta)
@@ -75,7 +75,7 @@
 - 客户端侧要做: apply 后在 Unity 生成 `BattleStateHash.cs.meta`。哈希只读状态，不影响对局。
 
 ## M-005 抽出对局会话 BattleSession，BattleManager 只保留表现 (P1)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-005.patch
+- 提交: c840826            - 补丁: CLIENT_SYNC/patches/M-005.patch
 - 类型: 逻辑 (行为不变)
 - 文件:
   - 新增 `Assets/Scripts/Game/Core/BattleSession.cs` (需在 Unity 生成 .meta)
@@ -111,7 +111,7 @@
   - 客户端 apply 前后用同一黄金回放复核 (P7 录制的回放逐帧哈希不变)。
 
 ## M-006 Protobuf 工具：跳过未知字段、uint32 / uint64、截断报错
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-006.patch
+- 提交: c07b8ec            - 补丁: CLIENT_SYNC/patches/M-006.patch
 - 类型: 协议
 - 文件:
   - 修改 `Assets/Scripts/Managers/Network/ProtoUtil.cs`、`Assets/Scripts/Managers/Network/GameMessages.cs`、`Assets/Scripts/Managers/Network/LobbyMessages.cs`
@@ -137,7 +137,7 @@
 - 客户端侧要做: 直接 apply (纯 C#，无新增 Unity 资源)。注意：收到格式错误的包时 `Deserialize` 现在会抛异常，原来是静默解析出错误值。
 
 ## M-007 共享战斗协议 Battle/ (P5)：帧包编解码、冗余窗口与 ack、帧同步核心、2001~2014 消息
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-007.patch
+- 提交: 1d198ea            - 补丁: CLIENT_SYNC/patches/M-007.patch
 - 类型: 协议
 - 文件:
   - 新增 `Assets/Scripts/Managers/Network/Battle/BattleProtocol.cs`、`BattlePackets.cs`、`FrameRedundancy.cs`、`LockstepCore.cs`、`PingTracker.cs` (需在 Unity 生成 .meta，含 `Battle` 目录)
@@ -170,7 +170,7 @@
 - 客户端侧要做: 直接 apply，之后在 Unity 生成 `Battle` 目录与 5 个新文件的 .meta。Unity 网络行为在 M-009 (P6) 切换前不变。
 
 ## M-008 大厅消息双向编解码 + 1007 新增 game_udp_addr
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-008.patch
+- 提交: ad3e92a            - 补丁: CLIENT_SYNC/patches/M-008.patch
 - 类型: 协议
 - 文件: 修改 `Assets/Scripts/Managers/Network/LobbyMessages.cs`、`Tests/LogicTests/Protocol/ProtocolTest.cs`
 - 原因:
@@ -184,7 +184,7 @@
 - 客户端侧要做: 直接 apply。`MatchGameNtf` 在 xLua 生成列表 (XLuaGenConfig) 中，新增字段 `game_udp_addr` 后重新执行 Generate Code (Lua 目前不读该字段，不重新生成也不影响运行)。
 
 ## M-009 逻辑数据包导出 + 纯 C# 加载器 + data_hash (P2)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-009.patch
+- 提交: 304ada0            - 补丁: CLIENT_SYNC/patches/M-009.patch
 - 类型: 数据
 - 文件:
   - 新增 `Assets/Scripts/Game/Data/LogicDataPack.cs`、`Assets/Scripts/Game/Data/LogicDtoDump.cs` (需在 Unity 生成 .meta，含 `Data` 目录)
@@ -224,7 +224,7 @@
   - 自检若报告问题，说明 JsonUtility 替身与 Unity 在该数据上的解析不同，把问题列表反馈给服务端修替身。
 
 ## M-010 回放格式 + 离线重放校验 (P7 / 服务器回放 / --verify-replay 共用)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-010.patch
+- 提交: 88be7a6            - 补丁: CLIENT_SYNC/patches/M-010.patch
 - 类型: 工具
 - 文件:
   - 新增 `Assets/Scripts/Game/Data/BattleReplay.cs` (需在 Unity 生成 .meta)
@@ -253,7 +253,7 @@
 - 客户端侧要做: 直接 apply；生成 `BattleReplay.cs.meta`。
 
 ## M-011 Unity 客户端战斗网络切换到 kcp2k + 不可靠帧协议 (P6)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-011.patch
+- 提交: 61ae6ff            - 补丁: CLIENT_SYNC/patches/M-011.patch
 - 类型: 客户端网络 (需 Unity 验证)
 - 文件:
   - 新增 `Assets/Scripts/Managers/Network/Battle/LockstepClient.cs`、`Assets/Scripts/Managers/Network/Battle/KcpBattleChannel.cs` (需在 Unity 生成 .meta)
@@ -316,7 +316,7 @@
   - 注意：kcp2k 在主线程驱动，移动端切到后台超过 10s (Timeout) 会被判掉线。原实现用后台线程收发，后台期间连接不会超时。需要后台保活时另行处理 (如 `Application.runInBackground` 或切后台提示)。
 
 ## M-012 Unity 客户端录制对局回放 (P7 黄金回放)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-012.patch
+- 提交: 54a0ab5            - 补丁: CLIENT_SYNC/patches/M-012.patch
 - 类型: 工具 (需 Unity 验证)
 - 文件:
   - 新增 `Assets/Scripts/Game/Data/BattleReplayRecorder.cs` (需在 Unity 生成 .meta)
@@ -342,7 +342,7 @@
   - 把该 `.khrp` 和同一时刻导出的 `logic_data.json` 一起交给服务端，作为黄金回放。可以的话再录一局联机。
 
 ## M-013 协议文档对齐 (game_api.md / client-api.md / lobby-api.md)
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-013.patch
+- 提交: 5cd9103            - 补丁: CLIENT_SYNC/patches/M-013.patch
 - 类型: 协议
 - 文件: 修改 `Assets/Scripts/Managers/Network/game_api.md`、`Assets/Scripts/Managers/Network/client-api.md`、`Assets/Scripts/Managers/Network/lobby-api.md`
 - 原因: 文档已过期 (仍写服务器按 33ms 推帧、2004 为 protobuf 包装的 6 字节、2005 为 RoomFrameUpdate、战斗走网关 9 字节头 + KCP 字节流)，与客户端代码和 M-006~M-012 的新协议不一致。

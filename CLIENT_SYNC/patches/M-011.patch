@@ -1,0 +1,2774 @@
+From 61ae6ff37b2e6224ce17e14b5abc69d4f7e30507 Mon Sep 17 00:00:00 2001
+From: Jwz-git <2653667536@qq.com>
+Date: Wed, 9 Dec 2026 14:04:35 +0000
+Subject: [PATCH] =?UTF-8?q?mirror:=20M-011=20Unity=20=E5=AE=A2=E6=88=B7?=
+ =?UTF-8?q?=E7=AB=AF=E6=88=98=E6=96=97=E7=BD=91=E7=BB=9C=E5=88=87=E6=8D=A2?=
+ =?UTF-8?q?=E5=88=B0=20kcp2k=20+=20=E4=B8=8D=E5=8F=AF=E9=9D=A0=E5=B8=A7?=
+ =?UTF-8?q?=E5=8D=8F=E8=AE=AE=20(P6)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .agents/testing.md                            |   2 +-
+ Assets/Scripts/Game/Core/BattleManager.cs     |  37 +-
+ Assets/Scripts/Game/GameFlow.cs               |  43 +-
+ Assets/Scripts/Managers/LobbyManager.cs       |   6 +-
+ Assets/Scripts/Managers/LockstepManager.cs    | 325 +++----
+ .../Managers/Network/Battle/BattlePackets.cs  |  26 +
+ .../Managers/Network/Battle/BattleProtocol.cs |  52 ++
+ .../Network/Battle/FrameRedundancy.cs         |  10 +-
+ .../Network/Battle/KcpBattleChannel.cs        | 180 ++++
+ .../Managers/Network/Battle/LockstepClient.cs | 376 +++++++++
+ .../Managers/Network/Battle/LockstepCore.cs   |   5 +-
+ .../Managers/Network/INetworkChannel.cs       |  12 +-
+ .../Managers/Network/KcpNetworkManager.cs     | 289 ++-----
+ .../Managers/Network/VirtualNetworkManager.cs | 108 ++-
+ Tests/LogicTests/Protocol/ClientScenes.cs     | 796 ++++++++++++++++++
+ Tests/LogicTests/Protocol/Protocol.csproj     |   2 +-
+ Tests/LogicTests/Protocol/ProtocolTest.cs     |   2 +
+ 17 files changed, 1757 insertions(+), 514 deletions(-)
+ create mode 100644 ClientMirror/Assets/Scripts/Managers/Network/Battle/KcpBattleChannel.cs
+ create mode 100644 ClientMirror/Assets/Scripts/Managers/Network/Battle/LockstepClient.cs
+ create mode 100644 ClientMirror/Tests/LogicTests/Protocol/ClientScenes.cs
+
+diff --git a/.agents/testing.md b/.agents/testing.md
+index 2bdfdf8..aee8a82 100644
+--- a/.agents/testing.md
++++ b/.agents/testing.md
+@@ -47,7 +47,7 @@ Tests/LogicTests/
+   Match/               # 3v3 车轮战对局 (BattleMatch)：阶段时长、KO / 时间耗尽 / 平局、换人请求、整场结果与完胜
+   Headless/            # Unity 替身语义：组件生命周期 (AddComponent / SetActive 触发 Awake)、JsonUtility 的 Unity 序列化规则
+   Session/             # 逻辑状态哈希 (BattleStateHash) 与对局会话 (BattleSession)：逐帧确定性、哈希敏感性、零分配
+-  Protocol/            # 网络协议编解码 (Protobuf 工具、战斗帧包、冗余窗口与 ack、帧同步时钟)
++  Protocol/            # 网络协议编解码 (Protobuf 工具、战斗帧包、冗余窗口与 ack、帧同步时钟)；联机客户端 LockstepClient (单机回环与原实现逐帧一致、联机端到端)、kcp2k 真实回环
+   Data/                # 逻辑数据包 (P2)：导出 → 加载还原，模板与对局逐帧一致、data_hash、JSON 解析一致性检查；回放格式与离线重放校验
+   Shared/              # 测试共用：DevRoster (代码构造的开发角色包，注入注册表)
+   Hurt/ Stride/        # 历史逐帧打印用例 (人工核对，无断言)
+diff --git a/Assets/Scripts/Game/Core/BattleManager.cs b/Assets/Scripts/Game/Core/BattleManager.cs
+index b8de6a8..7abfa5e 100644
+--- a/Assets/Scripts/Game/Core/BattleManager.cs
++++ b/Assets/Scripts/Game/Core/BattleManager.cs
+@@ -9,7 +9,9 @@
+ using KiHan.Logic;
+ using KiHan.Logic.AI;
+ using KiHan.Math;
++using KiHan.Logic.Data;
+ using KiHan.Network;
++using KiHan.Network.Battle;
+ using KiHan.View.Render;
+ using Managers;
+ 
+@@ -37,10 +39,21 @@ public void CreateBattle(uint roomId)
+         var gateway = GatewayManager.Instance;
+         if (gateway != null && gateway.IsAuthed)
+         {
+-            KcpNetworkManager.Instance.Connect(gateway.ServerIp, (ushort)gateway.UdpPort, gateway.ConnId, gateway.ConnKey);
+-            LockstepManager.Instance.Init(KcpNetworkManager.Instance, LockstepManager.OnlineInputDelayFrames);
+-            var req = new EnterRoomReq { room_id = (int)roomId };
+-            KcpNetworkManager.Instance.SendMsg(2001, req.Serialize());
++            // 战斗服地址：匹配成功 (1007) 给出的 game_udp_addr，为空时回退为网关 IP + udp_port
++            MatchGameNtf match = LobbyManager.Instance != null ? LobbyManager.Instance.LastMatch : null;
++            BattleEndpoint.Resolve(match != null ? match.game_udp_addr : null, gateway.ServerIp, gateway.UdpPort, out string host, out ushort port, out string error);
++            if (error != null) Debug.LogWarning($"[OnlineBattleFactory] {error}");
++
++            // 进房上报的逻辑身份 (服务器加载的逻辑与数据不同则拒绝进房 -3005)
++            BattleIdentity.DataHash = LogicDataHash.Resolve();
++
++            KcpNetworkManager kcp = KcpNetworkManager.Instance;
++            kcp.OnDisconnected -= LockstepManager.Instance.NotifyDisconnected;
++            kcp.OnDisconnected += LockstepManager.Instance.NotifyDisconnected;
++            kcp.Connect(host, port);
++            LockstepManager.Instance.Init(kcp, LockstepManager.OnlineInputDelayFrames);
++            // 握手完成前的可靠消息由通道排队，连上后发出
++            LockstepManager.Instance.EnterRoom((int)roomId, gateway.ConnId, gateway.ConnKey);
+         }
+         else
+         {
+@@ -254,6 +267,7 @@ private void StartBattle()
+     {
+         // 绑定帧同步回调 (须在连接网络前，单机虚拟网络会同步派发开局消息)
+         LockstepManager.Instance.OnExecuteFrame = OnBattleTick;
++        LockstepManager.Instance.StateHashSource = TryGetStateHash;
+         LockstepManager.Instance.OnGameStart -= OnGameStart;
+         LockstepManager.Instance.OnGameStart += OnGameStart;
+ 
+@@ -358,6 +372,20 @@ public void FillBotInput(uint frameId, InputFrame frame)
+         _bot.Think(p2, p1, frameId, frame);
+     }
+ 
++    /// <summary>
++    /// 第 frameId 帧执行后的状态哈希 (联机每 30 帧上报，服务器校验用)；本帧没有推进会话 (未就绪 / 跳过) 时不上报
++    /// </summary>
++    private bool TryGetStateHash(uint frameId, out ulong hash)
++    {
++        if (Session == null || Session.World.FrameId != frameId)
++        {
++            hash = 0;
++            return false;
++        }
++        hash = Session.ComputeStateHash();
++        return true;
++    }
++
+     public void OnBattleTick(RoomFrame frame)
+     {
+         if (!GameFlow.Instance.IsGameRunning || Session == null) return;
+@@ -399,6 +427,7 @@ public IEnumerator CleanupRoutine()
+         Debug.Log("[BattleManager] 正在清理战斗资源...");
+         GameFlow.Instance.SetGameRunning(false);
+         LockstepManager.Instance.OnExecuteFrame = null;
++        LockstepManager.Instance.StateHashSource = null;
+         LockstepManager.Instance.StopGame();
+ 
+         if (VirtualNetworkManager.Instance != null) VirtualNetworkManager.Instance.Stop();
+diff --git a/Assets/Scripts/Game/GameFlow.cs b/Assets/Scripts/Game/GameFlow.cs
+index dd2ee8b..7138421 100644
+--- a/Assets/Scripts/Game/GameFlow.cs
++++ b/Assets/Scripts/Game/GameFlow.cs
+@@ -44,7 +44,9 @@ private void Start()
+         LockstepManager lockstep = LockstepManager.Instance;
+         lockstep.OnRoomEntered += OnRoomEntered;
+         lockstep.OnLineupReceived += OnLineupReceived;
+-        lockstep.OnServerGameOver += OnServerGameOver;
++        lockstep.OnServerGameResult += OnServerGameOver;
++        lockstep.OnEnterRoomFailed += OnEnterRoomFailed;
++        lockstep.OnDisconnected += OnBattleDisconnected;
+     }
+ 
+     /// <summary>
+@@ -189,13 +191,46 @@ private void OnLineupReceived()
+     }
+ 
+     /// <summary>
+-    /// 服务器裁定结束：本地对局已结束 (正在显示结算) 时由结算界面返回；否则 (如对方掉线) 直接回大厅
++    /// 服务器裁定结束：本地对局已结束 (正在显示结算) 时由结算界面返回；否则 (如对方掉线、超时) 直接回大厅
+     /// </summary>
+-    private void OnServerGameOver(uint winnerUid)
++    private void OnServerGameOver(GameOverNtf ntf)
+     {
+         KiHan.Logic.BattleMatch match = BattleManager.Instance.Match;
+         if (match != null && match.Phase == KiHan.Logic.MatchPhase.Finished) return;
+-        UIManager.Instance.Toast("对局已结束");
++        switch ((KiHan.Network.Battle.GameOverReason)ntf.reason)
++        {
++            case KiHan.Network.Battle.GameOverReason.OpponentDisconnected:
++                UIManager.Instance.Toast(ntf.winner_game_id == LockstepManager.Instance.MyGameId ? "对手已掉线，你获胜了" : "对局已结束");
++                break;
++            case KiHan.Network.Battle.GameOverReason.Timeout:
++                UIManager.Instance.Toast("对局超时，已由服务器结算");
++                break;
++            default:
++                UIManager.Instance.Toast("对局已结束");
++                break;
++        }
++        ExitBattle();
++    }
++
++    /// <summary>
++    /// 进房失败 (如 -3005 逻辑版本 / 数据与服务器不一致)：提示后回大厅
++    /// </summary>
++    private void OnEnterRoomFailed(int errCode)
++    {
++        if (!_onlinePending) return;
++        UIManager.Instance.Toast(errCode == KiHan.Network.Battle.BattleErrorCode.VersionMismatch ? "客户端版本与服务器不一致，请更新后再试" : $"进入房间失败 ({errCode})");
++        ExitBattle();
++    }
++
++    /// <summary>
++    /// 与战斗服断开 (超时 / 服务器关闭)：本地对局已结束时忽略，否则提示后回大厅
++    /// </summary>
++    private void OnBattleDisconnected(string reason)
++    {
++        if (!_onlinePending && !IsGameRunning) return;
++        KiHan.Logic.BattleMatch match = BattleManager.Instance.Match;
++        if (match != null && match.Phase == KiHan.Logic.MatchPhase.Finished) return;
++        UIManager.Instance.Toast("与战斗服的连接已断开");
+         ExitBattle();
+     }
+ 
+diff --git a/Assets/Scripts/Managers/LobbyManager.cs b/Assets/Scripts/Managers/LobbyManager.cs
+index 2fbeaf7..238aaf8 100644
+--- a/Assets/Scripts/Managers/LobbyManager.cs
++++ b/Assets/Scripts/Managers/LobbyManager.cs
+@@ -11,6 +11,9 @@ public class LobbyManager : UnitySingleton<LobbyManager>
+         public Action<PlayerInfo> OnPlayerDataUpdated;
+         public Action<int> OnMatchResponse;
+         public Action<MatchGameNtf> OnMatchNtfReceived;
++
++        /// <summary>最近一次匹配成功通知 (1007)：进房时取战斗服地址 game_udp_addr</summary>
++        public MatchGameNtf LastMatch { get; private set; }
+         public Action<int, bool> OnMatchCancelResponse;
+         public Action OnCreateRoleRequired;
+         public Action<int> OnCreateRoleResponse;
+@@ -171,7 +174,8 @@ private void HandleMatchStopRsp(byte[] payload)
+         private void HandleMatchGameNtf(byte[] payload)
+         {
+             var ntf = MatchGameNtf.Deserialize(payload);
+-            Debug.Log($"[LobbyManager] MatchGameNtf: err_code={ntf.err_code}, room_id={ntf.room_id}");
++            Debug.Log($"[LobbyManager] MatchGameNtf: err_code={ntf.err_code}, room_id={ntf.room_id}, game_udp_addr={ntf.game_udp_addr}");
++            if (ntf.err_code == 0) LastMatch = ntf;
+             OnMatchNtfReceived?.Invoke(ntf);
+         }
+ 
+diff --git a/Assets/Scripts/Managers/LockstepManager.cs b/Assets/Scripts/Managers/LockstepManager.cs
+index 50a23fe..fbcc58b 100644
+--- a/Assets/Scripts/Managers/LockstepManager.cs
++++ b/Assets/Scripts/Managers/LockstepManager.cs
+@@ -3,127 +3,121 @@
+ using UnityEngine;
+ using KiHan.Logic;
+ using KiHan.Network;
++using KiHan.Network.Battle;
+ using Managers;
+ 
+ /// <summary>
+-/// 帧同步驱动 (客户端定时器驱动)
++/// 帧同步驱动 (客户端定时器驱动)：Unity 侧适配层，节奏与协议由共享的 LockstepClient / LockstepCore 实现 (无头客户端用同一份代码)
+ ///
+ /// 客户端自己的定时器按真实时间以 1/30 秒步进 (累加器，与渲染帧率无关)，每一步：
+-/// 1. 采样本机输入发往服务器，输入标记目标帧号 = 当前帧 + 1 + InputDelayFrames (输入延迟用于吸收网络往返)
+-/// 2. 执行下一个确认帧 (服务器合成的全体玩家输入)；未到达时本步等待 (不执行、不预测，逻辑只吃确认帧)
++/// 1. 采样本机输入：目标帧号 = 当前帧 + 1 + InputDelayFrames (输入延迟用于吸收网络往返)，以 2004 冗余包上报 (含服务器尚未确认的输入)
++/// 2. 执行下一个确认帧 (服务器合成的全体玩家输入，2005)；未到达时本步等待 (不执行、不预测，逻辑只吃确认帧)
+ /// 3. 追帧：已到达未执行的确认帧超过 MaxBufferedFrames 时同一步多执行几帧，把积压的延迟追回来
+ ///
+-/// 服务器只负责把各玩家同一帧号的输入合成确认帧下发 (2005)，不再驱动客户端节奏；
++/// 服务器只负责把各玩家同一帧号的输入合成确认帧下发，不驱动客户端节奏；
+ /// 单机训练场由 VirtualNetworkManager 收到输入后立即回送确认帧 (输入延迟 0)。
+-/// 单次 Update 最多走 MaxStepsPerUpdate 步，落后更多 (断点 / 长时间卡顿) 时丢弃积累的时间，不连续快进
++/// 单次 Update 最多走 MaxStepsPerUpdate 步，落后更多 (断点 / 长时间卡顿) 时丢弃积累的时间，不连续快进。
++/// 联机另外：每 500ms 测一次延迟 (OnPingUpdated)，每 30 帧上报一次状态哈希 (2014，服务器校验用)
+ /// </summary>
+ public class LockstepManager : UnitySingleton<LockstepManager>
+ {
+     /// <summary>
+     /// 联机默认输入延迟 (逻辑帧)：约 66ms，覆盖常见网络往返
+     /// </summary>
+-    public const int OnlineInputDelayFrames = 2;
++    public const int OnlineInputDelayFrames = LockstepCore.OnlineInputDelayFrames;
+ 
+-    /// <summary>
+-    /// 允许积压的确认帧数，超过后追帧
+-    /// </summary>
+-    private const int MaxBufferedFrames = 2;
+-
+-    /// <summary>
+-    /// 一步内最多执行的确认帧数 (含本步正常的 1 帧)
+-    /// </summary>
+-    private const int MaxFramesPerStep = 3;
+-
+-    /// <summary>
+-    /// 一次 Update 最多走的步数
+-    /// </summary>
+-    private const int MaxStepsPerUpdate = 4;
+-
+-    private static readonly double StepSeconds = 1.0 / GameConfig.LOGIC_FPS;
+-
+-    private uint _currFrameId;
+-    private uint _nextSendFrameId = 1;
+-    private double _accumulator;
+-    private bool _gameStarted;
+-
+-    /// <summary>
+-    /// 定时器时钟 (开局起累计的真实时间) 与最近一次执行逻辑帧的名义时刻 (该步应发生的时刻 = 本步结束时的时钟 - 剩余累加量)
+-    /// </summary>
+-    private double _clock;
+-    private double _lastTickClock;
+-
+-    private readonly SortedList<uint, RoomFrame> _serverFrames = new SortedList<uint, RoomFrame>();
++    private readonly LockstepClient _client = new LockstepClient();
++    private bool _wired;
+ 
+     public Action<RoomFrame> OnExecuteFrame;
+     public Action OnGameStart;
+-    public byte MyGameId { get; private set; }
++    public byte MyGameId => _client.MyGameId;
+ 
+     /// <summary>进入的房间号 (EnterRoomRsp)</summary>
+-    public int RoomId { get; private set; }
++    public int RoomId => _client.RoomId;
+ 
+     /// <summary>联机进房成功 (EnterRoomRsp)：之后由选人界面提交阵容并准备 (SubmitLineup)</summary>
+     public Action OnRoomEntered;
+ 
++    /// <summary>进房失败 (EnterRoomRsp 错误码，如 -3005 逻辑版本 / 数据与服务器不一致)</summary>
++    public Action<int> OnEnterRoomFailed;
++
+     /// <summary>收到双方阵容 (LineupNtf，2011)</summary>
+     public Action OnLineupReceived;
+ 
+     /// <summary>收到表情 (EmojiNtf，2009)：(game_id, 表情 id)，发送者自己也会收到</summary>
+     public Action<int, int> OnEmojiReceived;
+ 
+-    /// <summary>双方延迟 (毫秒) 更新：(game_id, ms)。前端接口，由网络层测得延迟后调用 ReportPing 触发</summary>
++    /// <summary>双方延迟 (毫秒) 更新：(game_id, ms)。本机为自己测得的延迟，对方取服务器转发的值</summary>
+     public Action<int, int> OnPingUpdated;
+ 
+     /// <summary>服务器裁定结束 (GameOverNtf，2007)：参数为胜者 uid (0 平局)</summary>
+     public Action<uint> OnServerGameOver;
+ 
++    /// <summary>服务器裁定结束 (GameOverNtf，2007) 的完整内容：胜者 game_id、结束原因 (GameOverReason)</summary>
++    public Action<GameOverNtf> OnServerGameResult;
++
++    /// <summary>与战斗服的连接断开 (超时 / 对端断开)</summary>
++    public Action<string> OnDisconnected;
++
++    /// <summary>
++    /// 状态哈希来源 (每 30 帧上报一次，服务器校验用)；由 BattleManager 在开战时设置
++    /// </summary>
++    public StateHashSource StateHashSource
++    {
++        get => _client.StateHash;
++        set => _client.StateHash = value;
++    }
++
+     /// <summary>
+     /// 最近一次收到的双方阵容 (game_id → 按出战顺序的成员)；进房时清空
+     /// </summary>
+-    public readonly Dictionary<int, List<LineupMember>> Lineups = new Dictionary<int, List<LineupMember>>();
++    public Dictionary<int, List<LineupMember>> Lineups => _client.Lineups;
+ 
+     /// <summary>
+     /// 本机输入延迟 (逻辑帧)，由 Init 指定
+     /// </summary>
+-    public int InputDelayFrames { get; private set; }
++    public int InputDelayFrames => _client.Core.InputDelayFrames;
+ 
+     /// <summary>
+     /// 已执行的最后一个逻辑帧
+     /// </summary>
+-    public uint CurrentFrameId => _currFrameId;
++    public uint CurrentFrameId => _client.Core.CurrentFrameId;
+ 
+     /// <summary>
+     /// 已到达、尚未执行的确认帧数
+     /// </summary>
+-    public int BufferedFrames => _serverFrames.Count;
++    public int BufferedFrames => _client.Core.BufferedFrames;
+ 
+     /// <summary>
+     /// 距最近一次逻辑帧的进度 [0, 1] (按定时器相位，与渲染帧率无关)：表现层在上一帧与当前帧快照之间插值用
+     /// 逻辑帧在渲染帧中的执行时机有抖动，不能用 Time.time 记录执行时刻；等待确认帧时停在 1 (保持当前帧快照，不回退)
+     /// </summary>
+-    public float TickAlpha => _gameStarted ? Mathf.Clamp01((float)((_clock - _lastTickClock) / StepSeconds)) : 1f;
++    public float TickAlpha => (float)_client.Core.TickProgress;
+ 
+     /// <summary>
+     /// 因确认帧未到达而等待的步数 (开局起累计，用于观察网络状况)
+     /// </summary>
+-    public int StalledSteps { get; private set; }
+-
+-    private INetworkChannel _netChannel;
++    public int StalledSteps => _client.Core.StalledSteps;
+ 
+     /// <summary>
+-    /// 本机输入与上报缓冲 (复用；网络层发送时会拷贝内容)
++    /// 帧同步客户端 (统计：追帧、冗余、延迟等)
+     /// </summary>
+-    private readonly InputFrame _localInput = new InputFrame();
+-    private readonly byte[] _sendBuffer = new byte[InputFrame.DataLength];
++    public LockstepClient Client => _client;
++
++    private INetworkChannel _netChannel;
+ 
+     public void Init(INetworkChannel channel, int inputDelayFrames)
+     {
++        Wire();
+         if (_netChannel != null)
+         {
+             _netChannel.OnMessageReceived -= HandleNetworkMessage;
+         }
+ 
+         _netChannel = channel;
+-        InputDelayFrames = Mathf.Max(0, inputDelayFrames);
++        _client.Channel = channel;
++        _client.Core.InputDelayFrames = Mathf.Max(0, inputDelayFrames);
+ 
+         if (_netChannel != null)
+         {
+@@ -131,6 +125,22 @@ public void Init(INetworkChannel channel, int inputDelayFrames)
+         }
+     }
+ 
++    private void Wire()
++    {
++        if (_wired) return;
++        _wired = true;
++        _client.CaptureLocalInput = CaptureLocalInput;
++        _client.ExecuteFrame = ExecuteFrame;
++        _client.RoomEntered = HandleRoomEntered;
++        _client.ReadyAcked = _ => Debug.Log("[Lockstep] PlayerReadyRsp");
++        _client.GameStarted = HandleGameStarted;
++        _client.LineupReceived = _ => OnLineupReceived?.Invoke();
++        _client.EmojiReceived = ntf => OnEmojiReceived?.Invoke(ntf.game_id, ntf.emoji_id);
++        _client.GameOverAcked = rsp => Debug.Log($"[Lockstep] GameOverRsp: err_code={rsp.err_code}");
++        _client.GameOver = HandleGameOver;
++        _client.PingUpdated = ReportPing;
++    }
++
+     protected override void OnDestroy()
+     {
+         base.OnDestroy();
+@@ -140,149 +150,57 @@ protected override void OnDestroy()
+         }
+     }
+ 
++    /// <summary>
++    /// 联机进房 (2001)：连接凭证由网关签发 (conn_id / conn_key)，同时上报本端逻辑版本与数据哈希
++    /// </summary>
++    public void EnterRoom(int roomId, uint connId, uint connKey)
++    {
++        _client.EnterRoom(roomId, connId, connKey);
++    }
++
+     public void StartGame()
+     {
+         Debug.Log($"[Lockstep] 帧同步启动 (客户端定时器驱动，输入延迟 {InputDelayFrames} 帧)");
+-        _gameStarted = true;
+-        _currFrameId = 0;
+-        _nextSendFrameId = 1;
+-        _accumulator = 0;
+-        _clock = 0;
+-        _lastTickClock = 0;
+-        StalledSteps = 0;
+-        _serverFrames.Clear();
++        _client.StartGame();
+         OnGameStart?.Invoke();
+     }
+ 
+     public void StopGame()
+     {
+         Debug.Log("[Lockstep] 停止帧同步");
+-        _gameStarted = false;
+-        _serverFrames.Clear();
+-        _currFrameId = 0;
+-        _nextSendFrameId = 1;
+-        _accumulator = 0;
++        _client.Stop();
+ 
+         if (_netChannel != null)
+         {
+             _netChannel.OnMessageReceived -= HandleNetworkMessage;
+             _netChannel = null;
+         }
++        _client.Channel = null;
+     }
+ 
+     private void Update()
+     {
+-        if (!_gameStarted) return;
+-
+-        double dt = Time.unscaledDeltaTime;
+-        _clock += dt;
+-        _accumulator += dt;
+-        int steps = 0;
+-        bool ticked = false;
+-        while (_gameStarted && _accumulator >= StepSeconds && steps < MaxStepsPerUpdate)
+-        {
+-            _accumulator -= StepSeconds;
+-            if (Step())
+-            {
+-                ticked = true;
+-                _lastTickClock = _clock - _accumulator;
+-            }
+-            steps++;
+-        }
+-        // 落后超过一步以上 (断点 / 长时间卡顿)：丢弃积累的时间，从现在重新计时
+-        if (_accumulator >= StepSeconds)
+-        {
+-            _accumulator = 0;
+-            if (ticked) _lastTickClock = _clock;
+-        }
++        _client.Update(Time.unscaledDeltaTime);
+     }
+ 
+-    /// <summary>
+-    /// 定时器的一步：上报输入 → 执行下一个确认帧 → 积压过多时追帧；返回是否执行了逻辑帧
+-    /// </summary>
+-    private bool Step()
++    private void CaptureLocalInput(uint frameId, InputFrame input)
+     {
+-        SendInputs();
+-
+-        if (!TryExecuteNext())
+-        {
+-            StalledSteps++;
+-            return false;
+-        }
+-
+-        int executed = 1;
+-        while (executed < MaxFramesPerStep && _serverFrames.Count > MaxBufferedFrames && TryExecuteNext())
+-        {
+-            executed++;
+-        }
+-        return true;
+-    }
+-
+-    /// <summary>
+-    /// 输入领先执行帧 InputDelayFrames 帧：补齐到目标帧号 (开局一次发出延迟窗口内的帧；追帧后补发跳过的帧)
+-    /// </summary>
+-    private void SendInputs()
+-    {
+-        uint target = _currFrameId + 1 + (uint)InputDelayFrames;
+-        while (_nextSendFrameId <= target && _gameStarted)
+-        {
+-            SendInputToServer(CaptureLocalInput(_nextSendFrameId));
+-            _nextSendFrameId++;
+-        }
+-    }
+-
+-    private bool TryExecuteNext()
+-    {
+-        uint next = _currFrameId + 1;
+-        if (!_serverFrames.TryGetValue(next, out RoomFrame frame)) return false;
+-
+-        _serverFrames.Remove(next);
+-        _currFrameId = next;
+-        OnExecuteFrame?.Invoke(frame);
+-        return true;
+-    }
+-
+-    private InputFrame CaptureLocalInput(uint frameId)
+-    {
+-        InputFrame input = _localInput;
+-        input.FrameId = frameId;
+-
+         // 使用统筹后的 InputManager 获取 8 方向编码和按键掩码
+         input.JoyStickDir = InputManager.Instance.GetJoystickDir();
+         input.Buttons = InputManager.Instance.GetCombinedButtons();
+-
+-        return input;
+     }
+ 
+-    private void SendInputToServer(InputFrame input)
++    private void ExecuteFrame(RoomFrame frame)
+     {
+-        // 按照新协议：raw_input 是 6 字节: [FrameId(4,大端)][Joystick(1)][Buttons(1)]
+-        byte[] raw = _sendBuffer;
+-        raw[0] = (byte)((input.FrameId >> 24) & 0xFF);
+-        raw[1] = (byte)((input.FrameId >> 16) & 0xFF);
+-        raw[2] = (byte)((input.FrameId >> 8) & 0xFF);
+-        raw[3] = (byte)(input.FrameId & 0xFF);
+-        raw[4] = input.JoyStickDir;
+-        raw[5] = (byte)input.Buttons;
+-
+-        if (_netChannel != null && _netChannel.IsConnected)
+-        {
+-            _netChannel.SendMsg(2004, raw);
+-        }
++        OnExecuteFrame?.Invoke(frame);
+     }
+ 
+     /// <summary>
+-    /// 本地服务器 (单机) 直接递交确认帧；已执行或重复的帧忽略
++    /// 本地服务器 (单机) 直接递交确认帧；已执行或重复的帧忽略 (内容被拷贝)
+     /// </summary>
+     public void InjectLocalFrame(RoomFrame frame)
+     {
+-        AddServerFrame(frame);
+-    }
+-
+-    private void AddServerFrame(RoomFrame frame)
+-    {
+-        if (frame == null || frame.FrameId <= _currFrameId || _serverFrames.ContainsKey(frame.FrameId)) return;
+-        _serverFrames.Add(frame.FrameId, frame);
++        _client.InjectFrame(frame);
+     }
+ 
+     /// <summary>
+@@ -291,8 +209,7 @@ private void AddServerFrame(RoomFrame frame)
+     public void SubmitLineup(List<LineupMember> members)
+     {
+         if (_netChannel == null) return;
+-        _netChannel.SendMsg(2010, new LineupReq { room_id = RoomId, members = members }.Serialize());
+-        _netChannel.SendMsg(2002, new PlayerReadyReq { room_id = RoomId }.Serialize());
++        _client.SubmitLineup(members);
+     }
+ 
+     /// <summary>
+@@ -300,8 +217,7 @@ public void SubmitLineup(List<LineupMember> members)
+     /// </summary>
+     public void SendEmoji(int emojiId)
+     {
+-        if (_netChannel == null || !_netChannel.IsConnected) return;
+-        _netChannel.SendMsg(2008, new EmojiReq { room_id = RoomId, emoji_id = emojiId }.Serialize());
++        _client.SendEmoji(emojiId);
+     }
+ 
+     /// <summary>
+@@ -309,8 +225,7 @@ public void SendEmoji(int emojiId)
+     /// </summary>
+     public void ReportGameOver(int winnerGameId, int p1Hp, int p2Hp)
+     {
+-        if (_netChannel == null || !_netChannel.IsConnected) return;
+-        _netChannel.SendMsg(2006, new GameOverReq { room_id = RoomId, winner_game_id = winnerGameId, p1_hp = p1Hp, p2_hp = p2Hp }.Serialize());
++        _client.ReportGameOver(winnerGameId, p1Hp, p2Hp);
+     }
+ 
+     /// <summary>
+@@ -321,52 +236,44 @@ public void ReportPing(int gameId, int milliseconds)
+         OnPingUpdated?.Invoke(gameId, milliseconds);
+     }
+ 
+-    private void HandleNetworkMessage(ushort cmdId, byte[] payload)
++    /// <summary>
++    /// 战斗通道断开 (KcpNetworkManager 回调)
++    /// </summary>
++    public void NotifyDisconnected(string reason)
+     {
+-        if (cmdId == 2005) // RoomFrameUpdate
+-        {
+-            var update = RoomFrameUpdate.Deserialize(payload);
+-            if (update != null) AddServerFrame(update.frame);
+-        }
+-        else if (cmdId == 2003) // GameStartNtf
+-        {
+-            Debug.Log($"[Lockstep] GameStartNtf");
+-            StartGame();
+-        }
+-        else if (cmdId == 2001) // EnterRoomRsp
+-        {
+-            var rsp = EnterRoomRsp.Deserialize(payload);
+-            if (rsp.err_code == 0)
+-            {
+-                MyGameId = (byte)rsp.my_game_id;
+-                RoomId = rsp.snapshot != null ? rsp.snapshot.room_id : 1;
+-                Lineups.Clear();
+-                Debug.Log($"[Lockstep] EnterRoomRsp: MyGameId={MyGameId}, Snapshot={rsp.snapshot?.player_list_json}");
+-                // 准备 (2002) 在选人确认后随阵容一起发送 (SubmitLineup)；单机虚拟网络不需要准备
+-                OnRoomEntered?.Invoke();
+-            }
+-        }
+-        else if (cmdId == 2002) // PlayerReadyRsp
+-        {
+-            Debug.Log($"[Lockstep] PlayerReadyRsp");
+-        }
+-        else if (cmdId == 2009) // EmojiNtf
+-        {
+-            var ntf = EmojiNtf.Deserialize(payload);
+-            OnEmojiReceived?.Invoke(ntf.game_id, ntf.emoji_id);
+-        }
+-        else if (cmdId == 2011) // LineupNtf
+-        {
+-            var ntf = LineupNtf.Deserialize(payload);
+-            Lineups.Clear();
+-            foreach (PlayerLineup lineup in ntf.lineups) Lineups[lineup.game_id] = lineup.members;
+-            OnLineupReceived?.Invoke();
+-        }
+-        else if (cmdId == 2007) // GameOverNtf
++        Debug.LogWarning($"[Lockstep] 与战斗服断开: {reason}");
++        OnDisconnected?.Invoke(reason);
++    }
++
++    private void HandleNetworkMessage(ushort cmdId, ArraySegment<byte> payload)
++    {
++        _client.HandleMessage(cmdId, payload);
++    }
++
++    private void HandleRoomEntered(EnterRoomRsp rsp)
++    {
++        if (rsp.err_code != 0)
+         {
+-            var ntf = GameOverNtf.Deserialize(payload);
+-            Debug.Log($"[Lockstep] GameOverNtf received, winner is {ntf.winner_uid}");
+-            OnServerGameOver?.Invoke(ntf.winner_uid);
++            Debug.LogError($"[Lockstep] EnterRoomRsp 失败: err_code={rsp.err_code}");
++            OnEnterRoomFailed?.Invoke(rsp.err_code);
++            return;
+         }
++        Debug.Log($"[Lockstep] EnterRoomRsp: MyGameId={MyGameId}, Snapshot={rsp.snapshot?.player_list_json}");
++        // 准备 (2002) 在选人确认后随阵容一起发送 (SubmitLineup)；单机虚拟网络不需要准备
++        OnRoomEntered?.Invoke();
++    }
++
++    private void HandleGameStarted(GameStartNtf ntf)
++    {
++        Debug.Log($"[Lockstep] GameStartNtf");
++        Debug.Log($"[Lockstep] 帧同步启动 (客户端定时器驱动，输入延迟 {InputDelayFrames} 帧)");
++        OnGameStart?.Invoke();
++    }
++
++    private void HandleGameOver(GameOverNtf ntf)
++    {
++        Debug.Log($"[Lockstep] GameOverNtf received, winner uid={ntf.winner_uid}, game_id={ntf.winner_game_id}, reason={ntf.reason}");
++        OnServerGameResult?.Invoke(ntf);
++        OnServerGameOver?.Invoke(ntf.winner_uid);
+     }
+ }
+diff --git a/Assets/Scripts/Managers/Network/Battle/BattlePackets.cs b/Assets/Scripts/Managers/Network/Battle/BattlePackets.cs
+index c6b8ca0..75bfa5c 100644
+--- a/Assets/Scripts/Managers/Network/Battle/BattlePackets.cs
++++ b/Assets/Scripts/Managers/Network/Battle/BattlePackets.cs
+@@ -160,6 +160,32 @@ public RoomFrame ToRoomFrame(int frameIndex)
+             }
+             return frame;
+         }
++
++        /// <summary>
++        /// 第 frameIndex 帧写入已有的确认帧 (复用实例，局内不分配)：InputFrames 按 game_id 1..playerCount 补齐，多余的槽位移除
++        /// </summary>
++        public void CopyTo(int frameIndex, RoomFrame frame)
++        {
++            uint frameId = FirstFrame + (uint)frameIndex;
++            frame.FrameId = frameId;
++            frame.PlayerCount = PlayerCount;
++            if (frame.InputFrames == null) frame.InputFrames = new Dictionary<byte, InputFrame>(PlayerCount);
++            for (int p = 0; p < PlayerCount; p++)
++            {
++                if (!frame.InputFrames.TryGetValue((byte)(p + 1), out InputFrame input) || input == null)
++                {
++                    input = new InputFrame();
++                    frame.InputFrames[(byte)(p + 1)] = input;
++                }
++                input.FrameId = frameId;
++                input.JoyStickDir = JoystickOf(frameIndex, p);
++                input.Buttons = ButtonsOf(frameIndex, p);
++            }
++            if (frame.InputFrames.Count > PlayerCount)
++            {
++                for (int id = PlayerCount + 1; id <= MaxPlayers; id++) frame.InputFrames.Remove((byte)id);
++            }
++        }
+     }
+ 
+     /// <summary>
+diff --git a/Assets/Scripts/Managers/Network/Battle/BattleProtocol.cs b/Assets/Scripts/Managers/Network/Battle/BattleProtocol.cs
+index 54025f9..d3f1b02 100644
+--- a/Assets/Scripts/Managers/Network/Battle/BattleProtocol.cs
++++ b/Assets/Scripts/Managers/Network/Battle/BattleProtocol.cs
+@@ -206,4 +206,56 @@ public static bool TryUnpack(ArraySegment<byte> message, out ushort cmd, out Arr
+             return true;
+         }
+     }
++
++    /// <summary>
++    /// 战斗服地址：1007 MatchGameNtf.game_udp_addr ("ip:port"、"host:port" 或 "[ipv6]:port")；为空时回退为网关 IP + 鉴权返回的 udp_port
++    /// </summary>
++    public static class BattleEndpoint
++    {
++        /// <summary>
++        /// 解析 "host:port"；格式错误或端口不在 1..65535 返回 false
++        /// </summary>
++        public static bool TryParse(string address, out string host, out ushort port)
++        {
++            host = null;
++            port = 0;
++            if (string.IsNullOrWhiteSpace(address)) return false;
++            string text = address.Trim();
++            string portText;
++            if (text.StartsWith("["))
++            {
++                int close = text.IndexOf(']');
++                if (close < 2 || close + 1 >= text.Length || text[close + 1] != ':') return false;
++                host = text.Substring(1, close - 1);
++                portText = text.Substring(close + 2);
++            }
++            else
++            {
++                int colon = text.LastIndexOf(':');
++                if (colon <= 0 || colon != text.IndexOf(':')) return false;
++                host = text.Substring(0, colon);
++                portText = text.Substring(colon + 1);
++            }
++            if (!int.TryParse(portText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int value) || value < 1 || value > ushort.MaxValue)
++            {
++                host = null;
++                return false;
++            }
++            port = (ushort)value;
++            return true;
++        }
++
++        /// <summary>
++        /// 选定战斗服地址：game_udp_addr 有效时用它 (返回 true)，否则用回退地址 (返回 false；game_udp_addr 非空但格式错误时 error 给出原因)
++        /// </summary>
++        public static bool Resolve(string gameUdpAddr, string fallbackHost, int fallbackPort, out string host, out ushort port, out string error)
++        {
++            error = null;
++            if (TryParse(gameUdpAddr, out host, out port)) return true;
++            if (!string.IsNullOrWhiteSpace(gameUdpAddr)) error = $"game_udp_addr 格式错误: {gameUdpAddr}，回退为网关地址";
++            host = fallbackHost;
++            port = fallbackPort > 0 && fallbackPort <= ushort.MaxValue ? (ushort)fallbackPort : (ushort)0;
++            return false;
++        }
++    }
+ }
+diff --git a/Assets/Scripts/Managers/Network/Battle/FrameRedundancy.cs b/Assets/Scripts/Managers/Network/Battle/FrameRedundancy.cs
+index 7191807..f20b268 100644
+--- a/Assets/Scripts/Managers/Network/Battle/FrameRedundancy.cs
++++ b/Assets/Scripts/Managers/Network/Battle/FrameRedundancy.cs
+@@ -101,6 +101,14 @@ public void Reset()
+         /// 处理一个 2005：每个首次收到的帧按帧号顺序 (包内顺序) 交给 deliver；返回新帧数
+         /// </summary>
+         public int Accept(FramePacket packet, Action<RoomFrame> deliver)
++        {
++            return Accept(packet, (p, i) => deliver(p.ToRoomFrame(i)));
++        }
++
++        /// <summary>
++        /// 同上，新帧以 (包, 包内下标) 交给 deliver (调用方自行复用 RoomFrame，局内不分配)
++        /// </summary>
++        public int Accept(FramePacket packet, Action<FramePacket, int> deliver)
+         {
+             if (packet.InputAck > InputAck) InputAck = packet.InputAck;
+             int fresh = 0;
+@@ -121,7 +129,7 @@ public int Accept(FramePacket packet, Action<RoomFrame> deliver)
+                 }
+                 _received[slot] = true;
+                 fresh++;
+-                deliver(packet.ToRoomFrame(i));
++                deliver(packet, i);
+             }
+             while (true)
+             {
+diff --git a/Assets/Scripts/Managers/Network/Battle/KcpBattleChannel.cs b/Assets/Scripts/Managers/Network/Battle/KcpBattleChannel.cs
+new file mode 100644
+index 0000000..d7dceff
+--- /dev/null
++++ b/Assets/Scripts/Managers/Network/Battle/KcpBattleChannel.cs
+@@ -0,0 +1,180 @@
++using System;
++using System.Collections.Generic;
++using kcp2k;
++
++namespace KiHan.Network.Battle
++{
++    /// <summary>
++    /// 客户端战斗通道 (纯 C#：Unity 的 KcpNetworkManager 与无头客户端共用)：kcp2k KcpClient + [CmdID u16 大端][Payload] 封包。
++    /// - 通道按命令号选择：2004 / 2005 / 2012 / 2013 走 Unreliable，其余走 Reliable (BattleCmd.IsUnreliable)
++    /// - kcp2k 握手 (cookie) 完成前发送的可靠消息先排队，连上后按顺序发出；不可靠消息直接丢弃 (帧协议自带冗余与重发)
++    /// - 非阻塞 socket，由调用方在主线程驱动：TickIncoming (处理收包与回调) / TickOutgoing (刷新发送)
++    /// - 本端主动 Disconnect 不触发 Disconnected；超时 (BattleNetConfig.TimeoutMs) 或对端断开才触发
++    /// </summary>
++    public sealed class KcpBattleChannel : IBattleChannel
++    {
++        /// <summary>创建 KcpClient (无头客户端用子类注入网络损伤)；参数依次为 kcp2k 的回调与配置</summary>
++        public delegate KcpClient ClientFactory(Action onConnected, Action<ArraySegment<byte>, KcpChannel> onData, Action onDisconnected,
++            Action<ErrorCode, string> onError, KcpConfig config);
++
++        private const int MaxPendingReliable = 64;
++
++        private readonly KcpConfig _config;
++        private readonly ClientFactory _factory;
++        private readonly Queue<byte[]> _pending = new Queue<byte[]>();
++        private byte[] _sendBuffer = new byte[1024];
++        private KcpClient _client;
++        private bool _closing;
++
++        /// <summary>握手完成 (可以发送)</summary>
++        public event Action Connected;
++
++        /// <summary>连接断开 (超时、对端断开、socket 错误)：参数为最近一次错误描述，没有错误为空串</summary>
++        public event Action<string> Disconnected;
++
++        /// <summary>收到一条消息：(命令号, payload)，payload 只在回调期间有效</summary>
++        public event Action<ushort, ArraySegment<byte>> MessageReceived;
++
++        public bool IsConnected => _client != null && _client.connected;
++
++        /// <summary>已调用 Connect 且尚未断开 (握手中或已连上)</summary>
++        public bool IsActive => _client != null && !_closing;
++
++        /// <summary>最近一次错误 (没有错误为 null)</summary>
++        public ErrorCode? LastError { get; private set; }
++        public string LastErrorMessage { get; private set; } = string.Empty;
++
++        public int ReliableSent { get; private set; }
++        public int UnreliableSent { get; private set; }
++        public int UnreliableDropped { get; private set; }
++        public int MessagesReceived { get; private set; }
++        public int MalformedMessages { get; private set; }
++
++        /// <summary>kcp 内部估算的往返延迟 (毫秒，仅观测)</summary>
++        public uint KcpRttMs => _client != null ? _client.rttInMilliseconds : 0;
++
++        public KcpBattleChannel(KcpConfig config = null, ClientFactory factory = null)
++        {
++            _config = config ?? BattleNetConfig.CreateKcpConfig();
++            _factory = factory ?? ((c, d, x, e, cfg) => new KcpClient(c, d, x, e, cfg));
++        }
++
++        public void Connect(string host, ushort port)
++        {
++            Disconnect();
++            _closing = false;
++            _pending.Clear();
++            LastError = null;
++            LastErrorMessage = string.Empty;
++            KcpClient client = null;
++            client = _factory(
++                () => OnConnected(client),
++                (message, channel) => OnData(client, message),
++                () => OnDisconnected(client),
++                (error, reason) => OnError(client, error, reason),
++                _config);
++            _client = client;
++            client.Connect(host, port);
++        }
++
++        public void Send(ushort cmdId, ArraySegment<byte> payload)
++        {
++            KcpClient client = _client;
++            if (client == null || _closing) return;
++            bool unreliable = BattleCmd.IsUnreliable(cmdId);
++            int count = payload.Array != null ? payload.Count : 0;
++            if (!client.connected)
++            {
++                if (unreliable)
++                {
++                    UnreliableDropped++;
++                    return;
++                }
++                if (_pending.Count >= MaxPendingReliable) _pending.Dequeue();
++                _pending.Enqueue(BattleEnvelope.Pack(cmdId, payload.Array, payload.Offset, count));
++                return;
++            }
++            int size = BattleEnvelope.HeaderSize + count;
++            if (_sendBuffer.Length < size) _sendBuffer = new byte[System.Math.Max(size, _sendBuffer.Length * 2)];
++            BigEndian.WriteU16(_sendBuffer, 0, cmdId);
++            if (count > 0) Buffer.BlockCopy(payload.Array, payload.Offset, _sendBuffer, BattleEnvelope.HeaderSize, count);
++            client.Send(new ArraySegment<byte>(_sendBuffer, 0, size), unreliable ? KcpChannel.Unreliable : KcpChannel.Reliable);
++            if (unreliable) UnreliableSent++;
++            else ReliableSent++;
++        }
++
++        public void TickIncoming()
++        {
++            _client?.TickIncoming();
++        }
++
++        public void TickOutgoing()
++        {
++            _client?.TickOutgoing();
++        }
++
++        public void Tick()
++        {
++            TickIncoming();
++            TickOutgoing();
++        }
++
++        /// <summary>主动断开 (通知对端，不触发 Disconnected)</summary>
++        public void Disconnect()
++        {
++            KcpClient client = _client;
++            if (client == null) return;
++            _closing = true;
++            _pending.Clear();
++            try
++            {
++                client.Disconnect();
++            }
++            catch (Exception)
++            {
++                // 断开时 socket 可能已失效
++            }
++            if (_client == client) _client = null;
++        }
++
++        private void OnConnected(KcpClient client)
++        {
++            if (client != _client) return;
++            while (_pending.Count > 0 && client.connected)
++            {
++                byte[] message = _pending.Dequeue();
++                client.Send(new ArraySegment<byte>(message), KcpChannel.Reliable);
++                ReliableSent++;
++            }
++            Connected?.Invoke();
++        }
++
++        private void OnData(KcpClient client, ArraySegment<byte> message)
++        {
++            if (client != _client || _closing) return;
++            if (!BattleEnvelope.TryUnpack(message, out ushort cmd, out ArraySegment<byte> payload))
++            {
++                MalformedMessages++;
++                return;
++            }
++            MessagesReceived++;
++            MessageReceived?.Invoke(cmd, payload);
++        }
++
++        private void OnError(KcpClient client, ErrorCode error, string reason)
++        {
++            if (client != _client) return;
++            LastError = error;
++            LastErrorMessage = reason ?? string.Empty;
++        }
++
++        private void OnDisconnected(KcpClient client)
++        {
++            if (client != _client) return;
++            bool local = _closing;
++            _client = null;
++            _pending.Clear();
++            if (!local) Disconnected?.Invoke(LastErrorMessage);
++        }
++    }
++}
+diff --git a/Assets/Scripts/Managers/Network/Battle/LockstepClient.cs b/Assets/Scripts/Managers/Network/Battle/LockstepClient.cs
+new file mode 100644
+index 0000000..f913210
+--- /dev/null
++++ b/Assets/Scripts/Managers/Network/Battle/LockstepClient.cs
+@@ -0,0 +1,376 @@
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using KiHan.Logic;
++
++namespace KiHan.Network.Battle
++{
++    /// <summary>
++    /// 战斗通道 (发送侧)。通道由命令号决定 (BattleCmd.IsUnreliable)；实现须在 Send 返回前拷贝 payload
++    /// </summary>
++    public interface IBattleChannel
++    {
++        bool IsConnected { get; }
++
++        void Send(ushort cmdId, ArraySegment<byte> payload);
++    }
++
++    /// <summary>
++    /// 取第 frameId 帧执行完后的状态哈希 (BattleSession.ComputeStateHash)；本端没有执行该帧 (如会话未就绪) 返回 false，不上报
++    /// </summary>
++    public delegate bool StateHashSource(uint frameId, out ulong hash);
++
++    /// <summary>
++    /// 联机帧同步客户端 (纯 C#：Unity 的 LockstepManager 与无头客户端共用，节奏与协议行为完全一致)
++    /// - 节奏：LockstepCore (1/30 秒定时器、输入延迟、确认帧未到停等、积压追帧)
++    /// - 2004：每步一个输入包，从服务器未确认的最早一帧起最多 32 帧 (InputSendWindow)，捎带已连续收到的确认帧号
++    /// - 2005：按帧号去重 (ConfirmedFrameReceiver)，新帧复用 RoomFrame 交给 LockstepCore；inputAck 裁剪输入冗余
++    /// - 2012 / 2013：每 500ms 测一次往返延迟，回报本机与表中其他玩家的延迟
++    /// - 2014：每 LOGIC_FPS 帧上报一次执行后的状态哈希
++    /// - 2001 / 2002 / 2003 / 2007 / 2009 / 2011：解析后以回调交给上层
++    /// 开局 (2003) 之前到达的 2005 直接丢弃 (不确认)，服务器按 ack 落后重发，开局时的清空不会丢帧。
++    /// 所有回调都在调用 Update / HandleMessage 的线程上同步触发
++    /// </summary>
++    public sealed class LockstepClient
++    {
++        private const int SendBufferSize = 2048;
++
++        private static readonly Stopwatch Clock = Stopwatch.StartNew();
++
++        private readonly InputSendWindow _inputs = new InputSendWindow();
++        private readonly ConfirmedFrameReceiver _receiver = new ConfirmedFrameReceiver();
++        private readonly PingTracker _ping = new PingTracker();
++        private readonly InputPacket _inputPacket = new InputPacket();
++        private readonly FramePacket _framePacket = new FramePacket();
++        private readonly PingReqPacket _pingReq = new PingReqPacket();
++        private readonly PingNtfPacket _pingNtf = new PingNtfPacket();
++        private readonly byte[] _sendBuffer = new byte[SendBufferSize];
++        private readonly InputFrame _capture = new InputFrame();
++        private readonly Stack<RoomFrame> _framePool = new Stack<RoomFrame>();
++        private readonly Action<FramePacket, int> _deliverFrame;
++        private bool _inRoom;
++
++        public LockstepCore Core { get; } = new LockstepCore();
++
++        public IBattleChannel Channel { get; set; }
++
++        /// <summary>毫秒时钟 (只用于延迟测量与观测，不参与逻辑)；默认进程内单调时钟</summary>
++        public Func<long> NowMs { get; set; } = () => Clock.ElapsedMilliseconds;
++
++        /// <summary>采样本机第 frameId 帧的输入：写入传入的 InputFrame (已清为无输入)</summary>
++        public Action<uint, InputFrame> CaptureLocalInput;
++
++        /// <summary>执行一个确认帧 (回调返回后 RoomFrame 会被复用，不要保留引用)</summary>
++        public Action<RoomFrame> ExecuteFrame;
++
++        /// <summary>状态哈希来源 (2014 上报用)；为空不上报</summary>
++        public StateHashSource StateHash;
++
++        public Action<EnterRoomRsp> RoomEntered;
++        public Action<PlayerReadyRsp> ReadyAcked;
++        public Action<GameStartNtf> GameStarted;
++        public Action<LineupNtf> LineupReceived;
++        public Action<EmojiNtf> EmojiReceived;
++        public Action<GameOverRsp> GameOverAcked;
++        public Action<GameOverNtf> GameOver;
++
++        /// <summary>延迟更新：(game_id, 毫秒)。本机为自己测得的平滑值，其他玩家取服务器 2013 表中的值</summary>
++        public Action<int, int> PingUpdated;
++
++        /// <summary>非战斗协议或解析失败的消息</summary>
++        public Action<ushort, ArraySegment<byte>> UnhandledMessage;
++
++        public byte MyGameId { get; private set; }
++
++        public int RoomId { get; private set; }
++
++        /// <summary>对局人数 (来自 2005；开局前为 0)</summary>
++        public int PlayerCount { get; private set; }
++
++        /// <summary>最近一次收到的双方阵容 (game_id → 按出战顺序的成员)；进房时清空</summary>
++        public Dictionary<int, List<LineupMember>> Lineups { get; } = new Dictionary<int, List<LineupMember>>();
++
++        // ---- 统计 (开局起累计，用于观测网络状况) ----
++        public int InputPacketsSent { get; private set; }
++        public int FramePacketsReceived { get; private set; }
++        public int InvalidPackets { get; private set; }
++        public int EarlyFramePackets { get; private set; }
++        public int HashReportsSent { get; private set; }
++        public int MaxPendingInputs { get; private set; }
++        public int DuplicateFrames => _receiver.DuplicateFrames;
++        public uint ContiguousFrame => _receiver.ContiguousFrame;
++        public uint InputAck => _inputs.ServerAck;
++        public int SmoothedRttMs => _ping.SmoothedRttMs;
++        public int LastRttMs => _ping.LastRttMs;
++
++        public LockstepClient()
++        {
++            Core.CaptureInput = OnCaptureInput;
++            Core.StepInputsCaptured = OnStepInputsCaptured;
++            Core.ExecuteFrame = OnExecuteFrame;
++            _deliverFrame = DeliverFrame;
++        }
++
++        /// <summary>
++        /// 推进定时器 (秒)；进房后按间隔发送延迟测量
++        /// </summary>
++        public void Update(double deltaSeconds)
++        {
++            if (_inRoom && IsConnected && _ping.TryFillRequest(_pingReq, NowMs()))
++            {
++                int size = _pingReq.Write(_sendBuffer, 0);
++                Channel.Send(BattleCmd.Ping, new ArraySegment<byte>(_sendBuffer, 0, size));
++            }
++            Core.Update(deltaSeconds);
++        }
++
++        /// <summary>
++        /// 开局 (收到 2003，或单机直接开局)：清空输入窗口、确认帧接收与统计，从第 1 帧开始
++        /// </summary>
++        public void StartGame()
++        {
++            _inputs.Reset();
++            _receiver.Reset();
++            InputPacketsSent = 0;
++            FramePacketsReceived = 0;
++            InvalidPackets = 0;
++            EarlyFramePackets = 0;
++            HashReportsSent = 0;
++            MaxPendingInputs = 0;
++            Core.Start();
++        }
++
++        /// <summary>
++        /// 停止帧同步并离开房间 (不再测延迟)
++        /// </summary>
++        public void Stop()
++        {
++            Core.Stop();
++            _inRoom = false;
++            _inputs.Reset();
++            _receiver.Reset();
++            _ping.Reset();
++        }
++
++        /// <summary>
++        /// 直接递交一个确认帧 (本地服务器；内容被拷贝，调用方可复用实例)
++        /// </summary>
++        public void InjectFrame(RoomFrame frame)
++        {
++            if (frame == null || frame.InputFrames == null || frame.FrameId <= Core.CurrentFrameId) return;
++            RoomFrame copy = RentFrame();
++            copy.FrameId = frame.FrameId;
++            copy.PlayerCount = frame.PlayerCount;
++            copy.InputFrames.Clear();
++            foreach (KeyValuePair<byte, InputFrame> kv in frame.InputFrames)
++            {
++                if (kv.Value == null) continue;
++                copy.InputFrames[kv.Key] = new InputFrame { FrameId = frame.FrameId, JoyStickDir = kv.Value.JoyStickDir, Buttons = kv.Value.Buttons };
++            }
++            Core.AddServerFrame(copy);
++        }
++
++        // ======================= 发送 =======================
++
++        private bool IsConnected => Channel != null && Channel.IsConnected;
++
++        /// <summary>进房 (2001)：携带网关签发的连接凭证与本端逻辑身份 (逻辑版本、数据哈希)</summary>
++        public void EnterRoom(int roomId, uint connId, uint connKey)
++        {
++            RoomId = roomId;
++            SendProto(BattleCmd.EnterRoom, new EnterRoomReq
++            {
++                room_id = roomId,
++                conn_id = connId,
++                conn_key = connKey,
++                logic_version = BattleIdentity.LogicVersion,
++                data_hash = BattleIdentity.DataHash ?? string.Empty
++            }.Serialize());
++        }
++
++        /// <summary>提交出战阵容并准备 (2010 + 2002)；服务器收齐双方阵容后广播 2011，全员准备后下发 2003</summary>
++        public void SubmitLineup(List<LineupMember> members)
++        {
++            SendProto(BattleCmd.Lineup, new LineupReq { room_id = RoomId, members = members }.Serialize());
++            SendProto(BattleCmd.PlayerReady, new PlayerReadyReq { room_id = RoomId }.Serialize());
++        }
++
++        /// <summary>表情 (2008)</summary>
++        public void SendEmoji(int emojiId)
++        {
++            if (!IsConnected) return;
++            SendProto(BattleCmd.Emoji, new EmojiReq { room_id = RoomId, emoji_id = emojiId }.Serialize());
++        }
++
++        /// <summary>上报本端算出的对局结果 (2006)：winnerGameId 为胜方 game_id，0 平局；服务器以自己的校验结果为准</summary>
++        public void ReportGameOver(int winnerGameId, int p1Hp, int p2Hp)
++        {
++            if (!IsConnected) return;
++            SendProto(BattleCmd.GameOver, new GameOverReq { room_id = RoomId, winner_game_id = winnerGameId, p1_hp = p1Hp, p2_hp = p2Hp }.Serialize());
++        }
++
++        private void SendProto(ushort cmd, byte[] payload)
++        {
++            Channel?.Send(cmd, new ArraySegment<byte>(payload ?? Array.Empty<byte>()));
++        }
++
++        private void OnCaptureInput(uint frameId)
++        {
++            InputFrame input = _capture;
++            input.FrameId = frameId;
++            input.JoyStickDir = JoystickDir.None;
++            input.Buttons = ButtonMask.None;
++            CaptureLocalInput?.Invoke(frameId, input);
++            // 非法方向与「无方向」在逻辑上等价 (InputToCommand 按无方向处理)，这里归一化，避免服务器按非法包丢弃
++            byte joystick = InputPacket.IsValidJoystick(input.JoyStickDir) ? input.JoyStickDir : JoystickDir.None;
++            _inputs.Push(frameId, joystick, input.Buttons);
++        }
++
++        private void OnStepInputsCaptured()
++        {
++            if (_inputs.PendingCount > MaxPendingInputs) MaxPendingInputs = _inputs.PendingCount;
++            if (!IsConnected || !_inputs.Fill(_inputPacket, _receiver.ContiguousFrame)) return;
++            int size = _inputPacket.Write(_sendBuffer, 0);
++            Channel.Send(BattleCmd.Input, new ArraySegment<byte>(_sendBuffer, 0, size));
++            InputPacketsSent++;
++        }
++
++        private void OnExecuteFrame(RoomFrame frame)
++        {
++            ExecuteFrame?.Invoke(frame);
++            uint frameId = frame.FrameId;
++            if (frameId % BattleNetConfig.HashReportInterval == 0 && StateHash != null && IsConnected && StateHash(frameId, out ulong hash))
++            {
++                SendProto(BattleCmd.StateHash, new StateHashReport { frame_id = frameId, hash = hash }.Serialize());
++                HashReportsSent++;
++            }
++            _framePool.Push(frame);
++        }
++
++        // ======================= 接收 =======================
++
++        /// <summary>
++        /// 处理一条战斗消息 (payload 只在调用期间有效)
++        /// </summary>
++        public void HandleMessage(ushort cmdId, ArraySegment<byte> payload)
++        {
++            switch (cmdId)
++            {
++                case BattleCmd.Frames:
++                    OnFrames(payload);
++                    return;
++                case BattleCmd.PingNtf:
++                    OnPingNtf(payload);
++                    return;
++            }
++
++            byte[] data = ToArray(payload);
++            try
++            {
++                switch (cmdId)
++                {
++                    case BattleCmd.EnterRoom:
++                        OnEnterRoomRsp(EnterRoomRsp.Deserialize(data));
++                        return;
++                    case BattleCmd.PlayerReady:
++                        ReadyAcked?.Invoke(PlayerReadyRsp.Deserialize(data));
++                        return;
++                    case BattleCmd.GameStart:
++                        GameStartNtf start = GameStartNtf.Deserialize(data);
++                        StartGame();
++                        GameStarted?.Invoke(start);
++                        return;
++                    case BattleCmd.GameOver:
++                        GameOverAcked?.Invoke(GameOverRsp.Deserialize(data));
++                        return;
++                    case BattleCmd.GameOverNtf:
++                        GameOver?.Invoke(GameOverNtf.Deserialize(data));
++                        return;
++                    case BattleCmd.EmojiNtf:
++                        EmojiReceived?.Invoke(EmojiNtf.Deserialize(data));
++                        return;
++                    case BattleCmd.LineupNtf:
++                        LineupNtf lineups = LineupNtf.Deserialize(data);
++                        Lineups.Clear();
++                        foreach (PlayerLineup lineup in lineups.lineups) Lineups[lineup.game_id] = lineup.members;
++                        LineupReceived?.Invoke(lineups);
++                        return;
++                }
++            }
++            catch (System.IO.InvalidDataException)
++            {
++                InvalidPackets++;
++            }
++            UnhandledMessage?.Invoke(cmdId, payload);
++        }
++
++        private void OnEnterRoomRsp(EnterRoomRsp rsp)
++        {
++            if (rsp.err_code == 0)
++            {
++                MyGameId = (byte)rsp.my_game_id;
++                if (rsp.snapshot != null && rsp.snapshot.room_id != 0) RoomId = rsp.snapshot.room_id;
++                Lineups.Clear();
++                _inRoom = true;
++                _ping.Reset();
++            }
++            RoomEntered?.Invoke(rsp);
++        }
++
++        private void OnFrames(ArraySegment<byte> payload)
++        {
++            if (!_framePacket.TryRead(payload.Array, payload.Offset, payload.Count))
++            {
++                InvalidPackets++;
++                return;
++            }
++            if (!Core.IsRunning)
++            {
++                // 开局前 (2003 尚未到达，不可靠通道可能先到)：不确认，等服务器重发
++                EarlyFramePackets++;
++                return;
++            }
++            FramePacketsReceived++;
++            PlayerCount = _framePacket.PlayerCount;
++            _receiver.Accept(_framePacket, _deliverFrame);
++            _inputs.OnServerAck(_receiver.InputAck);
++        }
++
++        private void DeliverFrame(FramePacket packet, int index)
++        {
++            if (packet.FirstFrame + (uint)index <= Core.CurrentFrameId) return;
++            RoomFrame frame = RentFrame();
++            packet.CopyTo(index, frame);
++            Core.AddServerFrame(frame);
++        }
++
++        private void OnPingNtf(ArraySegment<byte> payload)
++        {
++            if (!_pingNtf.TryRead(payload.Array, payload.Offset, payload.Count))
++            {
++                InvalidPackets++;
++                return;
++            }
++            int rtt = _ping.OnResponse(_pingNtf, NowMs());
++            if (rtt >= 0 && MyGameId != 0) PingUpdated?.Invoke(MyGameId, _ping.SmoothedRttMs);
++            for (int i = 0; i < _pingNtf.PlayerCount; i++)
++            {
++                int gameId = _pingNtf.GameIds[i];
++                if (gameId != MyGameId) PingUpdated?.Invoke(gameId, _pingNtf.RttMs[i]);
++            }
++        }
++
++        private RoomFrame RentFrame()
++        {
++            return _framePool.Count > 0 ? _framePool.Pop() : new RoomFrame { InputFrames = new Dictionary<byte, InputFrame>(2) };
++        }
++
++        private static byte[] ToArray(ArraySegment<byte> segment)
++        {
++            if (segment.Array == null || segment.Count == 0) return Array.Empty<byte>();
++            var data = new byte[segment.Count];
++            Buffer.BlockCopy(segment.Array, segment.Offset, data, 0, segment.Count);
++            return data;
++        }
++    }
++}
+diff --git a/Assets/Scripts/Managers/Network/Battle/LockstepCore.cs b/Assets/Scripts/Managers/Network/Battle/LockstepCore.cs
+index 511b753..054734c 100644
+--- a/Assets/Scripts/Managers/Network/Battle/LockstepCore.cs
++++ b/Assets/Scripts/Managers/Network/Battle/LockstepCore.cs
+@@ -43,7 +43,10 @@ public sealed class LockstepCore
+         private double _clock;
+         private double _lastTickClock;
+ 
+-        private readonly SortedList<uint, RoomFrame> _serverFrames = new SortedList<uint, RoomFrame>();
++        /// <summary>
++        /// 已到达未执行的确认帧 (按帧号查找，不依赖顺序)。用 Dictionary：增删查不分配 (.NET 的 SortedList.ContainsKey 每次分配)
++        /// </summary>
++        private readonly Dictionary<uint, RoomFrame> _serverFrames = new Dictionary<uint, RoomFrame>(64);
+ 
+         /// <summary>采样并登记该帧号的本机输入 (按帧号从 1 起连续调用)</summary>
+         public Action<uint> CaptureInput;
+diff --git a/Assets/Scripts/Managers/Network/INetworkChannel.cs b/Assets/Scripts/Managers/Network/INetworkChannel.cs
+index db4d6ab..04c0d09 100644
+--- a/Assets/Scripts/Managers/Network/INetworkChannel.cs
++++ b/Assets/Scripts/Managers/Network/INetworkChannel.cs
+@@ -1,22 +1,22 @@
+ using System;
++using KiHan.Network.Battle;
+ 
+ namespace KiHan.Network
+ {
+     /// <summary>
+-    /// 网络通道抽象接口，用于解耦具体网络实现（单机虚拟网 / 联机真实网关）
++    /// 网络通道抽象接口，用于解耦具体网络实现（单机虚拟网 / 联机战斗服）。
++    /// 发送：Send (IBattleChannel，通道按命令号选择，实现会拷贝 payload) 或 SendMsg (整段 byte[])
+     /// </summary>
+-    public interface INetworkChannel
++    public interface INetworkChannel : IBattleChannel
+     {
+-        bool IsConnected { get; }
+-        
+         /// <summary>
+         /// 发送协议数据包
+         /// </summary>
+         void SendMsg(ushort cmdId, byte[] payload);
+ 
+         /// <summary>
+-        /// 接收协议数据包事件
++        /// 接收协议数据包事件 (payload 只在回调期间有效，需要保留时自行拷贝)
+         /// </summary>
+-        event Action<ushort, byte[]> OnMessageReceived;
++        event Action<ushort, ArraySegment<byte>> OnMessageReceived;
+     }
+ }
+diff --git a/Assets/Scripts/Managers/Network/KcpNetworkManager.cs b/Assets/Scripts/Managers/Network/KcpNetworkManager.cs
+index 11770fe..91fc4d4 100644
+--- a/Assets/Scripts/Managers/Network/KcpNetworkManager.cs
++++ b/Assets/Scripts/Managers/Network/KcpNetworkManager.cs
+@@ -1,268 +1,97 @@
+ using System;
+-using System.Buffers;
+-using System.Collections.Concurrent;
+-using System.Net;
+-using System.Net.Sockets;
+-using System.Net.Sockets.Kcp;
+-using System.Threading;
+-using System.Threading.Tasks;
+-using UnityEngine;
++using kcp2k;
+ using KiHan.Network;
++using KiHan.Network.Battle;
++using UnityEngine;
+ 
+-public class KcpNetworkManager : UnitySingleton<KcpNetworkManager>, INetworkChannel, IKcpCallback
++/// <summary>
++/// 联机战斗通道 (kcp2k)：直连战斗服的 kcp2k 监听端口 (1007 game_udp_addr，为空时回退为网关 IP + udp_port)。
++/// 收发与封包由共享的 KcpBattleChannel 完成 (无头客户端用同一份代码)；这里只负责在主线程驱动：
++/// Update 处理收包 (执行顺序靠前，保证 LockstepManager 本帧能用上新到的确认帧)，LateUpdate 刷新发送 (带上本帧产生的输入)。
++/// 进房凭证 (conn_id / conn_key) 与逻辑身份在 2001 EnterRoomReq 中携带，不再有网关 UDP 头
++/// </summary>
++[DefaultExecutionOrder(-1000)]
++public class KcpNetworkManager : UnitySingleton<KcpNetworkManager>, INetworkChannel
+ {
+-    private PoolSegManager.Kcp _kcp;
+-    private Socket _udpSocket;
+-    private IPEndPoint _remoteEP;
+-
+-    private bool _isRunning = false;
+-
+-    // 9 字节网关头
+-    private const int HEADER_SIZE = 9;
+-    private const byte PKT_HANDSHAKE = 0;
+-    private const byte PKT_KCP = 1;
+-
+-    public uint ConnId { get; private set; }
+-    public uint ConnKey { get; private set; }
+-
+-    public bool IsConnected => _isRunning && _kcp != null;
+-
+-    public event Action<ushort, byte[]> OnMessageReceived;
+-    private ConcurrentQueue<Action> _mainThreadActions = new ConcurrentQueue<Action>();
+-
+-    public void Connect(string ip, ushort port, uint connId, uint connKey)
+-    {
+-        if (_isRunning) return;
++    private static bool _logBridged;
+ 
+-        Debug.Log($"[KcpNetworkManager] Connect KCP to {ip}:{port}, conv={connId}");
+-        ConnId = connId;
+-        ConnKey = connKey;
+-        _remoteEP = new IPEndPoint(IPAddress.Parse(ip), port);
++    private KcpBattleChannel _channel;
+ 
+-        // 初始化 KCP
+-        _kcp = new PoolSegManager.Kcp(connId, this);
+-        _kcp.NoDelay(1, 10, 2, 1);
+-        _kcp.WndSize(128, 128);
+-        _kcp.SetMtu(1400);
++    public bool IsConnected => _channel != null && _channel.IsConnected;
+ 
+-        try
+-        {
+-            _udpSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+-            _udpSocket.Connect(_remoteEP);
+-        }
+-        catch (Exception ex)
+-        {
+-            Debug.LogError($"[KcpNetworkManager] UDP Socket error: {ex.Message}");
+-            return;
+-        }
++    /// <summary>当前连接的战斗服地址 (host:port)</summary>
++    public string RemoteAddress { get; private set; } = string.Empty;
+ 
+-        _isRunning = true;
++    public KcpBattleChannel Channel => _channel;
+ 
+-        // 发送 UDP 握手包，让网关建立映射
+-        SendUdpHandshake();
++    public event Action<ushort, ArraySegment<byte>> OnMessageReceived;
+ 
+-        // 启动后台收发线程
+-        Task.Run(KcpUpdateLoop);
+-        Task.Run(UdpReceiveLoop);
++    /// <summary>与战斗服的连接断开 (超时 / 对端断开)：参数为原因；本端主动 Disconnect 不触发</summary>
++    public event Action<string> OnDisconnected;
+ 
+-        Debug.Log("[KcpNetworkManager] Connected and background loops started.");
+-    }
+-
+-    private void Update()
++    public void Connect(string host, ushort port)
+     {
+-        while (_mainThreadActions.TryDequeue(out var action))
+-        {
+-            action?.Invoke();
+-        }
+-    }
+-
+-    private async Task KcpUpdateLoop()
+-    {
+-        try
+-        {
+-            while (_isRunning)
+-            {
+-                if (_kcp != null)
+-                {
+-                    _kcp.Update(DateTimeOffset.UtcNow);
+-
+-                    int len;
+-                    do
+-                    {
+-                        var (buffer, avalidSize) = _kcp.TryRecv();
+-                        len = avalidSize;
+-                        if (buffer != null)
+-                        {
+-                            var temp = new byte[len];
+-                            buffer.Memory.Span.Slice(0, len).CopyTo(temp);
+-                            buffer.Dispose();
+-
+-                            ProcessKcpPayload(temp);
+-                        }
+-                    } while (len > 0);
+-                }
+-
+-                await Task.Delay(5); // KCP tick interval ~5ms
+-            }
+-        }
+-        catch (Exception e)
+-        {
+-            Debug.LogError($"[KcpNetworkManager] UpdateLoop Error: {e}");
+-        }
++        Disconnect();
++        BridgeLogs();
++        RemoteAddress = $"{host}:{port}";
++        Debug.Log($"[KcpNetworkManager] 连接战斗服 {RemoteAddress} (kcp2k)");
++        var channel = new KcpBattleChannel();
++        channel.MessageReceived += HandleMessage;
++        channel.Connected += () => Debug.Log($"[KcpNetworkManager] 已连接 {RemoteAddress}");
++        channel.Disconnected += HandleDisconnected;
++        _channel = channel;
++        channel.Connect(host, port);
+     }
+ 
+-    private async Task UdpReceiveLoop()
++    public void Send(ushort cmdId, ArraySegment<byte> payload)
+     {
+-        byte[] recvBuffer = new byte[8192];
+-        try
+-        {
+-            while (_isRunning)
+-            {
+-                if (_udpSocket == null || !_udpSocket.Connected) break;
+-                if (_udpSocket.Available > 0)
+-                {
+-                    int received = _udpSocket.Receive(recvBuffer);
+-                    if (received > HEADER_SIZE)
+-                    {
+-                        ProcessUdpPacket(recvBuffer, received);
+-                    }
+-                }
+-                else
+-                {
+-                    await Task.Delay(1);
+-                }
+-            }
+-        }
+-        catch (SocketException)
+-        {
+-            // socket closed
+-        }
+-        catch (Exception e)
+-        {
+-            Debug.LogError($"[KcpNetworkManager] UdpReceiveLoop Error: {e}");
+-        }
++        _channel?.Send(cmdId, payload);
+     }
+ 
+-    private void ProcessUdpPacket(byte[] buffer, int length)
++    public void SendMsg(ushort cmdId, byte[] payload)
+     {
+-        byte pktType = buffer[8];
+-        if (pktType == PKT_KCP)
+-        {
+-            ReadOnlySpan<byte> kcpRaw = buffer.AsSpan(HEADER_SIZE, length - HEADER_SIZE);
+-            _kcp.Input(kcpRaw);
+-        }
++        _channel?.Send(cmdId, new ArraySegment<byte>(payload ?? Array.Empty<byte>()));
+     }
+ 
+-    private void ProcessKcpPayload(byte[] data)
++    private void Update()
+     {
+-        int offset = 0;
+-        while (offset + 4 <= data.Length)
+-        {
+-            ushort frameLen = (ushort)((data[offset] << 8) | data[offset + 1]);
+-            int totalSize = frameLen + 2; 
+-
+-            if (offset + totalSize > data.Length) break;
+-
+-            ushort cmdId = (ushort)((data[offset + 2] << 8) | data[offset + 3]);
+-            int payloadLen = frameLen - 2;
+-            byte[] payload = new byte[payloadLen > 0 ? payloadLen : 0];
+-            if (payloadLen > 0)
+-                Array.Copy(data, offset + 4, payload, 0, payloadLen);
+-
+-            _mainThreadActions.Enqueue(() => OnMessageReceived?.Invoke(cmdId, payload));
+-
+-            offset += totalSize;
+-        }
++        _channel?.TickIncoming();
+     }
+ 
+-    public void SendMsg(ushort cmdId, byte[] payload)
++    private void LateUpdate()
+     {
+-        if (!_isRunning || _kcp == null) return;
+-
+-        int payloadLen = payload != null ? payload.Length : 0;
+-        ushort frameLen = (ushort)(2 + payloadLen); 
+-        byte[] buffer = new byte[2 + frameLen];     
+-
+-        buffer[0] = (byte)(frameLen >> 8);
+-        buffer[1] = (byte)(frameLen & 0xFF);
+-        buffer[2] = (byte)(cmdId >> 8);
+-        buffer[3] = (byte)(cmdId & 0xFF);
+-
+-        if (payloadLen > 0)
+-            Array.Copy(payload, 0, buffer, 4, payloadLen);
+-
+-        _kcp.Send(buffer.AsSpan());
++        _channel?.TickOutgoing();
+     }
+ 
+-    public void Output(IMemoryOwner<byte> buffer, int avalidLength)
++    public void Disconnect()
+     {
+-        if (_udpSocket == null || !_isRunning) 
+-        { 
+-            buffer.Dispose(); 
+-            return; 
+-        }
+-
+-        try
+-        {
+-            byte[] packet = BuildGatewayHeader(PKT_KCP, avalidLength);
+-            buffer.Memory.Span.Slice(0, avalidLength).CopyTo(packet.AsSpan(HEADER_SIZE));
+-            _udpSocket.Send(packet);
+-        }
+-        catch (Exception ex)
+-        {
+-            Debug.LogWarning($"[KcpNetworkManager] UDP Send Error: {ex.Message}");
+-        }
+-        finally
+-        {
+-            buffer.Dispose();
+-        }
++        KcpBattleChannel channel = _channel;
++        if (channel == null) return;
++        _channel = null;
++        channel.MessageReceived -= HandleMessage;
++        channel.Disconnected -= HandleDisconnected;
++        channel.Disconnect();
+     }
+ 
+-    private void SendUdpHandshake()
++    private void HandleMessage(ushort cmdId, ArraySegment<byte> payload)
+     {
+-        byte[] handshake = BuildGatewayHeader(PKT_HANDSHAKE);
+-        try
+-        {
+-            _udpSocket.Send(handshake);
+-        }
+-        catch (Exception ex)
+-        {
+-            Debug.LogError($"[KcpNetworkManager] UDP Handshake failed: {ex.Message}");
+-        }
++        OnMessageReceived?.Invoke(cmdId, payload);
+     }
+ 
+-    private byte[] BuildGatewayHeader(byte packetType, int extraSize = 0)
++    private void HandleDisconnected(string reason)
+     {
+-        byte[] buf = new byte[HEADER_SIZE + extraSize];
+-        buf[0] = (byte)((ConnId >> 24) & 0xFF);
+-        buf[1] = (byte)((ConnId >> 16) & 0xFF);
+-        buf[2] = (byte)((ConnId >> 8) & 0xFF);
+-        buf[3] = (byte)(ConnId & 0xFF);
+-
+-        buf[4] = (byte)((ConnKey >> 24) & 0xFF);
+-        buf[5] = (byte)((ConnKey >> 16) & 0xFF);
+-        buf[6] = (byte)((ConnKey >> 8) & 0xFF);
+-        buf[7] = (byte)(ConnKey & 0xFF);
+-
+-        buf[8] = packetType;
+-        return buf;
++        Debug.LogWarning($"[KcpNetworkManager] 与战斗服 {RemoteAddress} 断开: {reason}");
++        _channel = null;
++        OnDisconnected?.Invoke(reason);
+     }
+ 
+-    public void Disconnect()
++    private static void BridgeLogs()
+     {
+-        _isRunning = false;
+-        
+-        if (_udpSocket != null)
+-        {
+-            try { _udpSocket.Close(); } catch { }
+-            _udpSocket = null;
+-        }
+-
+-        if (_kcp != null)
+-        {
+-            try { _kcp.Dispose(); } catch { }
+-            _kcp = null;
+-        }
++        if (_logBridged) return;
++        _logBridged = true;
++        Log.Info = _ => { };
++        Log.Warning = Debug.LogWarning;
++        Log.Error = Debug.LogError;
+     }
+ 
+     protected override void OnDestroy()
+@@ -270,4 +99,4 @@ protected override void OnDestroy()
+         Disconnect();
+         base.OnDestroy();
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/Assets/Scripts/Managers/Network/VirtualNetworkManager.cs b/Assets/Scripts/Managers/Network/VirtualNetworkManager.cs
+index e7d9cf9..d18a4e8 100644
+--- a/Assets/Scripts/Managers/Network/VirtualNetworkManager.cs
++++ b/Assets/Scripts/Managers/Network/VirtualNetworkManager.cs
+@@ -1,51 +1,40 @@
+ using UnityEngine;
+ using System;
+ using System.Collections;
+-using System.Collections.Generic;
+ using KiHan.Logic;
+ using KiHan.Network;
++using KiHan.Network.Battle;
+ 
+ /// <summary>
+-/// 虚拟网络层 (单机 / 训练场的本地服务器)：
++/// 虚拟网络层 (单机 / 训练场的本地服务器)，说与联机相同的战斗协议：
+ /// - 进房 (2001) 后延时下发开局 (2003)
+-/// - 收到本机某一帧的输入 (2004) 立即合成该帧的确认帧递交给 LockstepManager：
++/// - 收到本机输入包 (2004) 立即为其中的新帧合成确认帧，以 2005 回送 (同步回调，与联机走同一条接收路径，inputAck 同时确认输入)：
+ ///   玩家 1 = 本机输入，玩家 2 = 训练场敌人 (面板按住的按键 + 人机) 或人机对战的人机
+-/// 节奏由客户端 LockstepManager 的定时器决定，本地服务器不计时；确认帧对象循环复用，局内不分配内存
++/// 节奏由客户端 LockstepManager 的定时器决定，本地服务器不计时；收发缓冲复用，局内不分配内存。
++/// 其他消息 (2008 表情、2012 延迟测量、2014 状态哈希等) 忽略
+ /// </summary>
+ public class VirtualNetworkManager : UnitySingleton<VirtualNetworkManager>, INetworkChannel
+ {
+     private const byte LocalSlot = 1;
+     private const byte DummySlot = 2;
+-
+-    /// <summary>
+-    /// 复用的确认帧数：本地服务器即时回包，待执行的帧不超过输入延迟 + 1 帧，留足余量
+-    /// </summary>
+-    private const int FramePoolSize = 8;
++    private const int PlayerCount = 2;
+ 
+     private bool _isRunning;
+-    private readonly RoomFrame[] _framePool = new RoomFrame[FramePoolSize];
+-    private int _framePoolNext;
++    private uint _lastFrame;
++    private readonly InputPacket _input = new InputPacket();
++    private readonly FramePacket _frames = new FramePacket();
++    private readonly InputFrame _dummy = new InputFrame();
++    private readonly byte[] _buffer = new byte[FramePacket.SizeOf(InputPacket.MaxCount, PlayerCount)];
+ 
+-    public event Action<ushort, byte[]> OnMessageReceived;
++    public event Action<ushort, ArraySegment<byte>> OnMessageReceived;
+ 
+     public bool IsConnected => _isRunning;
+ 
+-    public class EnterRoomRspExt
+-    {
+-        // 临时提供序列化解决单机测试报错
+-        public static byte[] Serialize(EnterRoomRsp rsp)
+-        {
+-            ProtoWriter writer = new ProtoWriter();
+-            if (rsp.err_code != 0) writer.WriteVarint(1, rsp.err_code);
+-            // Ignore other fields for local simulation 
+-            return writer.ToArray();
+-        }
+-    }
+-
+     public void Connect()
+     {
+         Debug.Log("[Net] Virtual Mode: Simulating Connection...");
+         _isRunning = true;
++        _lastFrame = 0;
+ 
+         // 模拟 EnterRoomRsp (2001)
+         EnterRoomRsp rsp = new EnterRoomRsp
+@@ -54,21 +43,50 @@ public void Connect()
+             my_game_id = LocalSlot,
+             snapshot = new RoomSnapshot { room_id = 999, player_list_json = "{}" }
+         };
+-        OnMessageReceived?.Invoke(2001, EnterRoomRspExt.Serialize(rsp));
++        Deliver(BattleCmd.EnterRoom, rsp.Serialize());
+ 
+         StartCoroutine(StartGameLater());
+     }
+ 
+     public void SendMsg(ushort cmdId, byte[] data)
+     {
+-        if (!_isRunning) return;
++        Send(cmdId, new ArraySegment<byte>(data ?? Array.Empty<byte>()));
++    }
+ 
+-        // PlayerFrameInput 原始 6 字节：[FrameId(4,大端)][Joystick(1)][Buttons(1)]
+-        if (cmdId == 2004 && data.Length == InputFrame.DataLength)
++    public void Send(ushort cmdId, ArraySegment<byte> payload)
++    {
++        if (!_isRunning || cmdId != BattleCmd.Input) return;
++        if (!_input.TryRead(payload.Array, payload.Offset, payload.Count)) return;
++        // 只确认紧接在已确认帧之后的新输入 (本地回环不丢包，正常情况每包恰好 1 个新帧)
++        if (_input.FirstFrame > _lastFrame + 1 || _input.LastFrame <= _lastFrame) return;
++
++        uint first = _lastFrame + 1;
++        int count = (int)(_input.LastFrame - _lastFrame);
++        _frames.InputAck = _input.LastFrame;
++        _frames.FirstFrame = first;
++        _frames.Count = count;
++        _frames.PlayerCount = PlayerCount;
++        for (int i = 0; i < count; i++)
+         {
+-            uint frameId = (uint)((data[0] << 24) | (data[1] << 16) | (data[2] << 8) | data[3]);
+-            LockstepManager.Instance.InjectLocalFrame(BuildFrame(frameId, data[4], (ButtonMask)data[5]));
++            uint frameId = first + (uint)i;
++            int src = (int)(frameId - _input.FirstFrame);
++            int at = i * PlayerCount * 2;
++            _frames.Inputs[at] = _input.Joysticks[src];
++            _frames.Inputs[at + 1] = (byte)_input.Buttons[src];
++
++            // 玩家 2：训练场敌人 (面板按住的按键 + 人机) 或人机对战的人机
++            InputFrame dummy = _dummy;
++            dummy.FrameId = frameId;
++            dummy.JoyStickDir = JoystickDir.None;
++            dummy.Buttons = ButtonMask.None;
++            BattleManager.Instance.FillBotInput(frameId, dummy);
++            _frames.Inputs[at + 2] = dummy.JoyStickDir;
++            _frames.Inputs[at + 3] = (byte)dummy.Buttons;
+         }
++        _lastFrame = _input.LastFrame;
++
++        int size = _frames.Write(_buffer, 0);
++        OnMessageReceived?.Invoke(BattleCmd.Frames, new ArraySegment<byte>(_buffer, 0, size));
+     }
+ 
+     public void Stop()
+@@ -82,34 +100,12 @@ private IEnumerator StartGameLater()
+         yield return new WaitForSeconds(0.5f);
+ 
+         // 模拟 GameStartNtf (2003)：LockstepManager 不解析其内容，只触发 StartGame
+-        OnMessageReceived?.Invoke(2003, Array.Empty<byte>());
++        _lastFrame = 0;
++        Deliver(BattleCmd.GameStart, Array.Empty<byte>());
+     }
+ 
+-    private RoomFrame BuildFrame(uint frameId, byte localDir, ButtonMask localButtons)
++    private void Deliver(ushort cmdId, byte[] payload)
+     {
+-        RoomFrame frame = _framePool[_framePoolNext];
+-        if (frame == null)
+-        {
+-            frame = new RoomFrame { InputFrames = new Dictionary<byte, InputFrame>(2) };
+-            frame.InputFrames[LocalSlot] = new InputFrame();
+-            frame.InputFrames[DummySlot] = new InputFrame();
+-            _framePool[_framePoolNext] = frame;
+-        }
+-        _framePoolNext = (_framePoolNext + 1) % FramePoolSize;
+-
+-        frame.FrameId = frameId;
+-
+-        InputFrame local = frame.InputFrames[LocalSlot];
+-        local.FrameId = frameId;
+-        local.JoyStickDir = localDir;
+-        local.Buttons = localButtons;
+-
+-        // 玩家 2：训练场敌人 (面板按住的按键 + 人机) 或人机对战的人机
+-        InputFrame dummy = frame.InputFrames[DummySlot];
+-        dummy.FrameId = frameId;
+-        dummy.JoyStickDir = JoystickDir.None;
+-        dummy.Buttons = ButtonMask.None;
+-        BattleManager.Instance.FillBotInput(frameId, dummy);
+-        return frame;
++        OnMessageReceived?.Invoke(cmdId, new ArraySegment<byte>(payload));
+     }
+ }
+diff --git a/Tests/LogicTests/Protocol/ClientScenes.cs b/Tests/LogicTests/Protocol/ClientScenes.cs
+new file mode 100644
+index 0000000..e07c217
+--- /dev/null
++++ b/Tests/LogicTests/Protocol/ClientScenes.cs
+@@ -0,0 +1,796 @@
++using System;
++using System.Collections.Generic;
++using System.Diagnostics;
++using System.Linq;
++using System.Net;
++using System.Threading;
++using kcp2k;
++using KiHan.Logic;
++using KiHan.Network;
++using KiHan.Network.Battle;
++
++/// <summary>
++/// P6：共享的联机客户端 (LockstepClient) 与 kcp2k 通道 (KcpBattleChannel)
++/// </summary>
++static class ClientScenes
++{
++    private static Action<bool, string> _check;
++
++    private static void Check(bool ok, string msg) => _check(ok, msg);
++
++    sealed class Rng
++    {
++        private ulong _state;
++        public Rng(int seed) { _state = (ulong)seed * 6364136223846793005UL + 1442695040888963407UL; Next(); }
++        public uint Next() { _state = _state * 6364136223846793005UL + 1442695040888963407UL; return (uint)(_state >> 33); }
++        public double NextDouble() => Next() / (double)(1u << 31);
++        public int Range(int min, int max) => min + (int)(Next() % (uint)(max - min));
++    }
++
++    static byte[] Envelope(ushort cmd, byte[] payload) => BattleEnvelope.Pack(cmd, payload);
++
++    static ArraySegment<byte> Seg(byte[] data) => new ArraySegment<byte>(data);
++
++    /// <summary>本机第 f 帧的输入 (与帧号绑定的确定值)</summary>
++    static (byte joy, byte btn) LocalInput(uint f)
++    {
++        uint h = f * 2654435761u;
++        byte joy = (h >> 7) % 3 == 0 ? JoystickDir.None : (byte)((h >> 11) % 8);
++        byte btn = (byte)((h >> 17) % 5 == 0 ? 1 << (int)((h >> 21) % 7) : 0);
++        return (joy, btn);
++    }
++
++    /// <summary>人机第 f 帧的输入：依赖已执行帧的状态 (state)，计算时机不同就会得到不同输入</summary>
++    static (byte joy, byte btn) BotInput(uint f, ulong state)
++    {
++        ulong h = (state ^ f) * 0x9E3779B97F4A7C15UL;
++        byte joy = (h >> 40) % 9 == 8 ? JoystickDir.None : (byte)((h >> 40) % 9);
++        return (joy, (byte)((h >> 24) & 0x7F));
++    }
++
++    static ulong Mix(ulong state, RoomFrame f)
++    {
++        ulong h = state ^ f.FrameId;
++        foreach (var kv in f.InputFrames.OrderBy(k => k.Key))
++        {
++            h = (h ^ kv.Value.JoyStickDir) * 1099511628211UL;
++            h = (h ^ (byte)kv.Value.Buttons) * 1099511628211UL;
++        }
++        return h;
++    }
++
++    // ============== 11. 单机回环：LockstepClient + 本地服务器 (VirtualNetworkManager 的做法) vs 原 LockstepManager + 原虚拟网络 ==============
++
++    /// <summary>与新 VirtualNetworkManager 相同：收到 2004 为紧接已确认帧的新输入合成确认帧 (玩家 2 为人机)，以 2005 同步回送</summary>
++    sealed class Loopback : IBattleChannel
++    {
++        public LockstepClient Client;
++        public Func<uint, (byte, byte)> Bot;
++        public int Ignored;
++        private uint _last;
++        private readonly InputPacket _in = new InputPacket();
++        private readonly FramePacket _out = new FramePacket();
++        private readonly byte[] _buffer = new byte[1024];
++
++        public bool IsConnected => true;
++
++        public void Reset() => _last = 0;
++
++        public void Send(ushort cmd, ArraySegment<byte> payload)
++        {
++            if (cmd != BattleCmd.Input) { Ignored++; return; }
++            if (!_in.TryRead(payload.Array, payload.Offset, payload.Count)) return;
++            if (_in.FirstFrame > _last + 1 || _in.LastFrame <= _last) return;
++            uint first = _last + 1;
++            int count = (int)(_in.LastFrame - _last);
++            _out.InputAck = _in.LastFrame;
++            _out.FirstFrame = first;
++            _out.Count = count;
++            _out.PlayerCount = 2;
++            for (int i = 0; i < count; i++)
++            {
++                uint f = first + (uint)i;
++                int src = (int)(f - _in.FirstFrame);
++                _out.Inputs[i * 4] = _in.Joysticks[src];
++                _out.Inputs[i * 4 + 1] = (byte)_in.Buttons[src];
++                (byte joy, byte btn) = Bot(f);
++                _out.Inputs[i * 4 + 2] = joy;
++                _out.Inputs[i * 4 + 3] = btn;
++            }
++            _last = _in.LastFrame;
++            int size = _out.Write(_buffer, 0);
++            Client.HandleMessage(BattleCmd.Frames, new ArraySegment<byte>(_buffer, 0, size));
++        }
++    }
++
++    static void CompareOffline(int seed)
++    {
++        var rng = new Rng(seed);
++        // 原路径：原 LockstepManager (输入延迟 0) + 原虚拟网络 (收到某帧输入立即递交该帧的确认帧)
++        var reference = new ReferenceLockstep();
++        reference.Init(0);
++        ulong refState = 0;
++        var a = new List<string>();
++        int update = 0;
++        reference.SendInput = f =>
++        {
++            (byte joy, byte btn) = LocalInput(f);
++            (byte bj, byte bb) = BotInput(f, refState);
++            reference.AddServerFrame(new RoomFrame
++            {
++                FrameId = f,
++                InputFrames = new Dictionary<byte, InputFrame>
++                {
++                    [1] = new InputFrame { FrameId = f, JoyStickDir = joy, Buttons = (ButtonMask)btn },
++                    [2] = new InputFrame { FrameId = f, JoyStickDir = bj, Buttons = (ButtonMask)bb }
++                }
++            });
++        };
++        reference.OnExecuteFrame = f =>
++        {
++            refState = Mix(refState, f);
++            a.Add($"u{update}:ex{f.FrameId}:{f.InputFrames[1].JoyStickDir},{(byte)f.InputFrames[1].Buttons},{f.InputFrames[2].JoyStickDir},{(byte)f.InputFrames[2].Buttons}");
++        };
++
++        // 新路径
++        var client = new LockstepClient();
++        ulong newState = 0;
++        var b = new List<string>();
++        var loop = new Loopback { Client = client, Bot = f => BotInput(f, newState) };
++        client.Channel = loop;
++        client.Core.InputDelayFrames = 0;
++        client.CaptureLocalInput = (f, input) => { (byte joy, byte btn) = LocalInput(f); input.JoyStickDir = joy; input.Buttons = (ButtonMask)btn; };
++        client.ExecuteFrame = f =>
++        {
++            newState = Mix(newState, f);
++            b.Add($"u{update}:ex{f.FrameId}:{f.InputFrames[1].JoyStickDir},{(byte)f.InputFrames[1].Buttons},{f.InputFrames[2].JoyStickDir},{(byte)f.InputFrames[2].Buttons}");
++        };
++        client.HandleMessage(BattleCmd.EnterRoom, Seg(new EnterRoomRsp { err_code = 0, my_game_id = 1, snapshot = new RoomSnapshot { room_id = 999, player_list_json = "{}" } }.Serialize()));
++        client.HandleMessage(BattleCmd.GameStart, Seg(Array.Empty<byte>()));
++        reference.StartGame();
++
++        int mismatch = 0;
++        for (update = 0; update < 4000; update++)
++        {
++            uint r = rng.Next() % 1000;
++            double dt = r < 5 ? 1.5 : r < 25 ? 0.2 : (8 + rng.Range(0, 30)) / 1000.0;
++            reference.Update(dt);
++            client.Update(dt);
++            if (client.Core.CurrentFrameId != reference.CurrentFrameId || client.Core.StalledSteps != reference.StalledSteps
++                || (float)client.Core.TickProgress != reference.TickAlpha || client.Core.BufferedFrames != reference.BufferedFrames) mismatch++;
++        }
++        int firstDiff = Enumerable.Range(0, Math.Min(a.Count, b.Count)).FirstOrDefault(i => a[i] != b[i], -1);
++        Check(a.Count == b.Count && firstDiff < 0 && mismatch == 0 && refState == newState && a.Count > 1000,
++            $"seed {seed}：执行 {b.Count} 帧，逐帧 (所在 Update、帧号、双方输入) 一致 (首个不同 {firstDiff})，状态不同 {mismatch} 次，停等 {client.Core.StalledSteps}，忽略的非输入消息 {loop.Ignored} 条 (2012)");
++    }
++
++    static void OfflineAllocations()
++    {
++        var client = new LockstepClient();
++        ulong state = 0;
++        var loop = new Loopback { Client = client, Bot = f => BotInput(f, state) };
++        client.Channel = loop;
++        client.Core.InputDelayFrames = 0;
++        client.CaptureLocalInput = (f, input) => { (byte joy, byte btn) = LocalInput(f); input.JoyStickDir = joy; input.Buttons = (ButtonMask)btn; };
++        client.ExecuteFrame = f => state = state * 31 + f.FrameId + f.InputFrames[1].JoyStickDir;
++        client.HandleMessage(BattleCmd.EnterRoom, Seg(new EnterRoomRsp { err_code = 0, my_game_id = 1 }.Serialize()));
++        client.HandleMessage(BattleCmd.GameStart, Seg(Array.Empty<byte>()));
++        for (int i = 0; i < 300; i++) client.Update(1.0 / 30);
++        long before = GC.GetAllocatedBytesForCurrentThread();
++        for (int i = 0; i < 3000; i++) client.Update(1.0 / 30);
++        long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
++        Check(bytes == 0 && client.Core.CurrentFrameId >= 3300, $"单机回环稳定运行 3000 步 (执行到第 {client.Core.CurrentFrameId} 帧) 分配 {bytes} 字节 (确认帧复用、收发缓冲复用)");
++    }
++
++    // ============== 12. 联机端到端：两个 LockstepClient + 最小战斗服 (含控制消息) ==============
++
++    /// <summary>可靠通道：按序、固定延迟 + 抖动 (不丢包，模拟 KCP 重传后的结果)；不可靠通道：LossyLink</summary>
++    sealed class Link
++    {
++        private readonly Rng _rng;
++        private readonly double _loss, _reorder, _dup;
++        private readonly int _delay, _jitter;
++        private readonly List<(long at, long seq, byte[] data)> _unreliable = new List<(long, long, byte[])>();
++        private readonly Queue<(long at, byte[] data)> _reliable = new Queue<(long, byte[])>();
++        private long _seq, _lastReliableAt;
++        public int UnreliableSent, Dropped, ReliableSent;
++
++        public Link(Rng rng, double loss, int delay, int jitter, double reorder, double dup)
++        {
++            _rng = rng; _loss = loss; _delay = delay; _jitter = jitter; _reorder = reorder; _dup = dup;
++        }
++
++        public void Send(long now, ushort cmd, ArraySegment<byte> payload)
++        {
++            byte[] data = BattleEnvelope.Pack(cmd, payload.Array, payload.Offset, payload.Count);
++            long at = now + _delay + (_jitter > 0 ? _rng.Range(-_jitter, _jitter + 1) : 0);
++            if (!BattleCmd.IsUnreliable(cmd))
++            {
++                ReliableSent++;
++                // 丢包时 KCP 重传：多等一个往返
++                if (_rng.NextDouble() < _loss) at += 2 * _delay;
++                _lastReliableAt = Math.Max(_lastReliableAt, Math.Max(at, now));
++                _reliable.Enqueue((_lastReliableAt, data));
++                return;
++            }
++            UnreliableSent++;
++            int copies = _rng.NextDouble() < _dup ? 2 : 1;
++            for (int c = 0; c < copies; c++)
++            {
++                if (_rng.NextDouble() < _loss) { Dropped++; continue; }
++                long t = at;
++                if (_rng.NextDouble() < _reorder) t += _rng.Range(20, 120);
++                _unreliable.Add((Math.Max(t, now), _seq++, data));
++            }
++        }
++
++        public void Deliver(long now, Action<ushort, ArraySegment<byte>> receive)
++        {
++            while (_reliable.Count > 0 && _reliable.Peek().at <= now)
++            {
++                byte[] data = _reliable.Dequeue().data;
++                BattleEnvelope.TryUnpack(Seg(data), out ushort cmd, out ArraySegment<byte> payload);
++                receive(cmd, payload);
++            }
++            _unreliable.Sort((x, y) => x.at != y.at ? x.at.CompareTo(y.at) : x.seq.CompareTo(y.seq));
++            int n = 0;
++            while (n < _unreliable.Count && _unreliable[n].at <= now) n++;
++            var ready = _unreliable.GetRange(0, n);
++            _unreliable.RemoveRange(0, n);
++            foreach (var item in ready)
++            {
++                BattleEnvelope.TryUnpack(Seg(item.data), out ushort cmd, out ArraySegment<byte> payload);
++                receive(cmd, payload);
++            }
++        }
++    }
++
++    sealed class LinkChannel : IBattleChannel
++    {
++        public Link Up;
++        public Func<long> Now;
++        public bool IsConnected => true;
++        public void Send(ushort cmd, ArraySegment<byte> payload) => Up.Send(Now(), cmd, payload);
++    }
++
++    /// <summary>最小战斗服：进房校验逻辑身份、交换阵容 (2011 早于 2003)、全员准备后开局、收齐输入即确认 (无超时填充)、ack 落后重发、延迟表、哈希与结果记录</summary>
++    sealed class MiniServer
++    {
++        public const int RoomId = 7;
++        private readonly int _players;
++        public Link[] Down;
++        public readonly ConfirmedFrameLog Log;
++        private readonly Dictionary<uint, byte[]>[] _inputs;
++        private readonly uint[] _inputAck, _clientAck;
++        private readonly long[] _lastSend;
++        private readonly int[] _rtt;
++        private readonly LineupReq[] _lineups;
++        private readonly bool[] _ready;
++        private bool _lineupSent, _started;
++        private readonly InputPacket _packet = new InputPacket();
++        private readonly FramePacket _frames = new FramePacket();
++        private readonly PingReqPacket _ping = new PingReqPacket();
++        private readonly PingNtfPacket _pingNtf = new PingNtfPacket();
++        private readonly byte[] _buffer = new byte[2048];
++        public string ExpectedDataHash = "";
++        public int Illegal, Late, Resends, Rejected;
++        public readonly Dictionary<uint, ulong>[] Hashes;
++        public readonly GameOverReq[] Results;
++
++        public MiniServer(int players)
++        {
++            _players = players;
++            Log = new ConfirmedFrameLog(players);
++            _inputs = Enumerable.Range(0, players).Select(_ => new Dictionary<uint, byte[]>()).ToArray();
++            _inputAck = new uint[players];
++            _clientAck = new uint[players];
++            _lastSend = new long[players];
++            _rtt = new int[players];
++            _lineups = new LineupReq[players];
++            _ready = new bool[players];
++            Hashes = Enumerable.Range(0, players).Select(_ => new Dictionary<uint, ulong>()).ToArray();
++            Results = new GameOverReq[players];
++        }
++
++        private void Reply(int p, long now, ushort cmd, byte[] payload) => Down[p].Send(now, cmd, Seg(payload));
++
++        public void Receive(int p, ushort cmd, ArraySegment<byte> payload, long now)
++        {
++            byte[] data = payload.ToArray();
++            switch (cmd)
++            {
++                case BattleCmd.EnterRoom:
++                    EnterRoomReq req = EnterRoomReq.Deserialize(data);
++                    if (req.logic_version != BattleIdentity.LogicVersion || req.data_hash != ExpectedDataHash)
++                    {
++                        Rejected++;
++                        Reply(p, now, cmd, new EnterRoomRsp { err_code = BattleErrorCode.VersionMismatch }.Serialize());
++                        return;
++                    }
++                    Reply(p, now, cmd, new EnterRoomRsp { err_code = 0, my_game_id = p + 1, snapshot = new RoomSnapshot { room_id = RoomId, player_list_json = "[]" } }.Serialize());
++                    return;
++                case BattleCmd.Lineup:
++                    _lineups[p] = LineupReq.Deserialize(data);
++                    if (!_lineupSent && _lineups.All(l => l != null))
++                    {
++                        _lineupSent = true;
++                        var ntf = new LineupNtf();
++                        for (int i = 0; i < _players; i++) ntf.lineups.Add(new PlayerLineup { game_id = i + 1, members = _lineups[i].members });
++                        for (int i = 0; i < _players; i++) Reply(i, now, BattleCmd.LineupNtf, ntf.Serialize());
++                    }
++                    TryStart(now);
++                    return;
++                case BattleCmd.PlayerReady:
++                    _ready[p] = true;
++                    Reply(p, now, cmd, new PlayerReadyRsp { err_code = 0 }.Serialize());
++                    TryStart(now);
++                    return;
++                case BattleCmd.Input:
++                    OnInput(p, payload, now);
++                    return;
++                case BattleCmd.Ping:
++                    if (!_ping.TryRead(payload.Array, payload.Offset, payload.Count)) { Illegal++; return; }
++                    _rtt[p] = _ping.MyRttMs;
++                    _pingNtf.Seq = _ping.Seq;
++                    _pingNtf.ClientTimeMs = _ping.ClientTimeMs;
++                    _pingNtf.PlayerCount = _players;
++                    for (int i = 0; i < _players; i++) { _pingNtf.GameIds[i] = (byte)(i + 1); _pingNtf.RttMs[i] = (ushort)_rtt[i]; }
++                    int len = _pingNtf.Write(_buffer, 0);
++                    Down[p].Send(now, BattleCmd.PingNtf, new ArraySegment<byte>(_buffer, 0, len));
++                    return;
++                case BattleCmd.StateHash:
++                    StateHashReport report = StateHashReport.Deserialize(data);
++                    Hashes[p][report.frame_id] = report.hash;
++                    return;
++                case BattleCmd.GameOver:
++                    Results[p] = GameOverReq.Deserialize(data);
++                    Reply(p, now, cmd, new GameOverRsp { err_code = 0 }.Serialize());
++                    return;
++                default:
++                    Illegal++;
++                    return;
++            }
++        }
++
++        private void TryStart(long now)
++        {
++            if (_started || !_lineupSent || !_ready.All(r => r)) return;
++            _started = true;
++            for (int i = 0; i < _players; i++) Reply(i, now, BattleCmd.GameStart, new GameStartNtf { room_id = RoomId }.Serialize());
++        }
++
++        private void OnInput(int p, ArraySegment<byte> payload, long now)
++        {
++            if (!_packet.TryRead(payload.Array, payload.Offset, payload.Count)) { Illegal++; return; }
++            if (_packet.AckFrame > _clientAck[p]) _clientAck[p] = Math.Min(_packet.AckFrame, Log.LastFrame);
++            for (int i = 0; i < _packet.Count; i++)
++            {
++                uint f = _packet.FirstFrame + (uint)i;
++                if (f <= Log.LastFrame) { Late++; continue; }
++                if (f > Log.LastFrame + BattleNetConfig.DefaultMaxInputLead || !InputPacket.IsValidJoystick(_packet.Joysticks[i])) { Illegal++; continue; }
++                if (!_inputs[p].ContainsKey(f)) _inputs[p][f] = new[] { _packet.Joysticks[i], (byte)_packet.Buttons[i] };
++            }
++            while (_inputs[p].ContainsKey(_inputAck[p] + 1)) _inputAck[p]++;
++            bool confirmed = false;
++            var frame = new byte[_players * 2];
++            while (true)
++            {
++                uint next = Log.LastFrame + 1;
++                if (!Enumerable.Range(0, _players).All(i => _inputs[i].ContainsKey(next))) break;
++                for (int i = 0; i < _players; i++) { Buffer.BlockCopy(_inputs[i][next], 0, frame, i * 2, 2); _inputs[i].Remove(next); }
++                Log.Append(frame, 0);
++                confirmed = true;
++            }
++            if (confirmed) for (int i = 0; i < _players; i++) SendFrames(i, now);
++        }
++
++        public void Tick(long now)
++        {
++            for (int p = 0; p < _players; p++)
++            {
++                if (_clientAck[p] < Log.LastFrame && now - _lastSend[p] >= BattleNetConfig.FrameResendIntervalMs) { Resends++; SendFrames(p, now); }
++            }
++        }
++
++        private void SendFrames(int p, long now)
++        {
++            _lastSend[p] = now;
++            uint first = _clientAck[p] + 1;
++            while (first <= Log.LastFrame)
++            {
++                int n = Log.FillPacket(_frames, Math.Max(_inputAck[p], 0), first);
++                int len = _frames.Write(_buffer, 0);
++                Down[p].Send(now, BattleCmd.Frames, new ArraySegment<byte>(_buffer, 0, len));
++                first += (uint)n;
++            }
++        }
++    }
++
++    sealed class OnlineClient
++    {
++        public readonly LockstepClient Client = new LockstepClient();
++        public readonly List<RoomFrame> Executed = new List<RoomFrame>();
++        public readonly List<(byte joy, byte btn)> Captured = new List<(byte, byte)> { (0, 0) };
++        public readonly Dictionary<int, int> Pings = new Dictionary<int, int>();
++        public ulong State;
++        public readonly Dictionary<uint, ulong> StateAt = new Dictionary<uint, ulong>();
++        public int EnterErr = int.MinValue;
++        public bool LineupsReceived, Started;
++        public GameOverRsp OverAck;
++
++        public OnlineClient(int seed, LinkChannel channel, List<LineupMember> lineup)
++        {
++            var rng = new Rng(seed);
++            Client.Channel = channel;
++            Client.NowMs = channel.Now;
++            Client.Core.InputDelayFrames = LockstepCore.OnlineInputDelayFrames;
++            Client.CaptureLocalInput = (f, input) =>
++            {
++                byte joy = rng.Next() % 3 == 0 ? JoystickDir.None : (byte)(rng.Next() % 8);
++                byte btn = (byte)(rng.Next() % 5 == 0 ? 1 << (int)(rng.Next() % 7) : 0);
++                Captured.Add((joy, btn));
++                input.JoyStickDir = joy;
++                input.Buttons = (ButtonMask)btn;
++            };
++            Client.ExecuteFrame = f =>
++            {
++                // 复制一份 (回调返回后 RoomFrame 会被复用)
++                Executed.Add(new RoomFrame
++                {
++                    FrameId = f.FrameId,
++                    InputFrames = f.InputFrames.ToDictionary(kv => kv.Key, kv => new InputFrame { FrameId = f.FrameId, JoyStickDir = kv.Value.JoyStickDir, Buttons = kv.Value.Buttons })
++                });
++                State = Mix(State, f);
++                StateAt[f.FrameId] = State;
++            };
++            Client.StateHash = (uint frame, out ulong hash) => { hash = State; return true; };
++            Client.RoomEntered = rsp => { EnterErr = rsp.err_code; if (rsp.err_code == 0) Client.SubmitLineup(lineup); };
++            Client.LineupReceived = _ => LineupsReceived = true;
++            Client.GameStarted = _ => Started = true;
++            Client.GameOverAcked = rsp => OverAck = rsp;
++            Client.PingUpdated = (id, ms) => Pings[id] = ms;
++        }
++    }
++
++    static void RunOnline(int seed, double loss, int delayMs, int jitterMs, double reorder, double dup, int frames)
++    {
++        var rng = new Rng(seed);
++        long now = 0;
++        var server = new MiniServer(2) { ExpectedDataHash = "00000000deadbeef" };
++        BattleIdentity.DataHash = "00000000deadbeef";
++        server.Down = new Link[2];
++        var lineups = new[]
++        {
++            new List<LineupMember> { new LineupMember { character_id = 99001, secret = "dev_scroll" }, new LineupMember { character_id = 99002 } },
++            new List<LineupMember> { new LineupMember { character_id = 99003 } },
++        };
++        var clients = new OnlineClient[2];
++        var ups = new Link[2];
++        for (int p = 0; p < 2; p++)
++        {
++            ups[p] = new Link(rng, loss, delayMs, jitterMs, reorder, dup);
++            server.Down[p] = new Link(rng, loss, delayMs, jitterMs, reorder, dup);
++            clients[p] = new OnlineClient(seed * 10 + p, new LinkChannel { Up = ups[p], Now = () => now }, lineups[p]);
++            clients[p].Client.EnterRoom(MiniServer.RoomId, (uint)(100 + p), 0xC0FFEEu);
++        }
++        const long limitMs = 600_000;
++        bool reported = false;
++        while (now < limitMs && (clients.Any(c => c.Executed.Count < frames) || clients.Any(c => c.OverAck == null)))
++        {
++            now += 1;
++            for (int p = 0; p < 2; p++)
++            {
++                int pp = p;
++                ups[p].Deliver(now, (cmd, payload) => server.Receive(pp, cmd, payload, now));
++                server.Down[p].Deliver(now, clients[p].Client.HandleMessage);
++            }
++            server.Tick(now);
++            for (int p = 0; p < 2; p++)
++            {
++                if ((now + p * 7) % 16 != 0) continue;
++                clients[p].Client.Update(0.016 + (rng.Next() % 3) / 1000.0);
++            }
++            if (!reported && clients.All(c => c.Executed.Count >= frames))
++            {
++                reported = true;
++                foreach (OnlineClient c in clients) c.Client.ReportGameOver(1, 100, 0);
++            }
++        }
++        bool done = clients.All(c => c.Executed.Count >= frames);
++        bool sameAsLog = clients.All(c => c.Executed.Take(frames).Select((f, i) => f.FrameId == (uint)(i + 1)
++            && Enumerable.Range(0, 2).All(p => f.InputFrames[(byte)(p + 1)].JoyStickDir == server.Log.JoystickOf(f.FrameId, p) && f.InputFrames[(byte)(p + 1)].Buttons == server.Log.ButtonsOf(f.FrameId, p))).All(x => x));
++        bool inputsKept = Enumerable.Range(0, 2).All(p => Enumerable.Range(1, frames).All(f =>
++            server.Log.JoystickOf((uint)f, p) == clients[p].Captured[f].joy && (byte)server.Log.ButtonsOf((uint)f, p) == clients[p].Captured[f].btn));
++        uint lastReport = (uint)(frames / BattleNetConfig.HashReportInterval * BattleNetConfig.HashReportInterval);
++        bool hashes = Enumerable.Range(0, 2).All(p =>
++            Enumerable.Range(1, frames / BattleNetConfig.HashReportInterval).All(k => server.Hashes[p].TryGetValue((uint)(k * BattleNetConfig.HashReportInterval), out ulong h) && h == clients[p].StateAt[(uint)(k * BattleNetConfig.HashReportInterval)])
++            && server.Hashes[p].Keys.All(k => k % BattleNetConfig.HashReportInterval == 0));
++        bool hashesAgree = server.Hashes[0].Keys.Intersect(server.Hashes[1].Keys).All(k => server.Hashes[0][k] == server.Hashes[1][k]) && server.Hashes[0].ContainsKey(lastReport);
++        bool control = clients.All(c => c.EnterErr == 0 && c.LineupsReceived && c.Started && c.OverAck != null && c.Client.RoomId == MiniServer.RoomId
++            && c.Client.Lineups.Count == 2 && c.Client.Lineups[1].Count == 2 && c.Client.Lineups[1][0].secret == "dev_scroll" && c.Client.Lineups[2][0].character_id == 99003)
++            && clients[0].Client.MyGameId == 1 && clients[1].Client.MyGameId == 2 && server.Results.All(r => r != null && r.winner_game_id == 1 && r.room_id == MiniServer.RoomId);
++        bool pings = clients.All(c => c.Pings.ContainsKey(1) && c.Pings.ContainsKey(2) && c.Client.SmoothedRttMs > 0);
++        string stats = string.Join("；", clients.Select((c, i) =>
++            $"{i + 1}P 停等 {c.Client.Core.StalledSteps} 步 追帧 {c.Client.Core.CatchUpSteps} 次 (+{c.Client.Core.CatchUpFrames}) 重复帧 {c.Client.DuplicateFrames} 2004 {c.Client.InputPacketsSent} 包 (丢 {ups[i].Dropped}) 未确认输入峰值 {c.Client.MaxPendingInputs} RTT {c.Client.SmoothedRttMs}ms 对方 {c.Pings.GetValueOrDefault(2 - i)}ms 哈希上报 {c.Client.HashReportsSent}"));
++        Check(done && sameAsLog && inputsKept && hashes && hashesAgree && control && pings && server.Illegal == 0,
++            $"seed {seed} loss {loss} delay {delayMs}±{jitterMs} reorder {reorder} dup {dup}: 模拟 {now / 1000.0:F1}s 执行 {frames} 帧 完成={done} 与服务器一致={sameAsLog} 输入无丢失={inputsKept} 哈希每 {BattleNetConfig.HashReportInterval} 帧上报且一致={hashes && hashesAgree} " +
++            $"控制消息 (进房 / 阵容 / 开局 / 结果)={control} 延迟={pings} 非法包 {server.Illegal}；服务器重发 {server.Resends} 次 迟到输入 {server.Late}；{stats}");
++    }
++
++    // ============== 13. 客户端细节 ==============
++
++    sealed class Recorder : IBattleChannel
++    {
++        public bool Connected = true;
++        public readonly List<(ushort cmd, byte[] data)> Sent = new List<(ushort, byte[])>();
++        public bool IsConnected => Connected;
++        public void Send(ushort cmd, ArraySegment<byte> payload) => Sent.Add((cmd, payload.ToArray()));
++    }
++
++    static byte[] Frames(uint inputAck, uint first, int count, int players, byte seed = 0)
++    {
++        var p = new FramePacket { InputAck = inputAck, FirstFrame = first, Count = count, PlayerCount = players };
++        for (int i = 0; i < count * players * 2; i += 2) { p.Inputs[i] = (byte)((seed + i) % 8); p.Inputs[i + 1] = (byte)i; }
++        var buffer = new byte[FramePacket.SizeOf(count, players)];
++        p.Write(buffer, 0);
++        return buffer;
++    }
++
++    static void ClientDetails()
++    {
++        long now = 1000;
++        var rec = new Recorder();
++        var client = new LockstepClient { Channel = rec, NowMs = () => now };
++        var executed = new List<uint>();
++        client.ExecuteFrame = f => executed.Add(f.FrameId);
++        EnterRoomRsp entered = null;
++        client.RoomEntered = rsp => entered = rsp;
++
++        // 进房被拒 (-3005)：不算进房，不发延迟测量
++        client.EnterRoom(5, 11, 22);
++        var req = EnterRoomReq.Deserialize(rec.Sent[0].data);
++        Check(rec.Sent[0].cmd == BattleCmd.EnterRoom && req.room_id == 5 && req.conn_id == 11 && req.conn_key == 22 && req.logic_version == GameConfig.LOGIC_VERSION && req.data_hash == BattleIdentity.DataHash,
++            $"2001 携带房间、conn_id / conn_key、logic_version {req.logic_version}、data_hash {req.data_hash}");
++        client.HandleMessage(BattleCmd.EnterRoom, Seg(new EnterRoomRsp { err_code = BattleErrorCode.VersionMismatch }.Serialize()));
++        rec.Sent.Clear();
++        client.Update(1.0);
++        Check(entered != null && entered.err_code == -3005 && client.MyGameId == 0 && rec.Sent.Count == 0, "进房返回 -3005：回调给出错误码，不记为进房、不测延迟");
++
++        // 进房成功：测延迟
++        client.HandleMessage(BattleCmd.EnterRoom, Seg(new EnterRoomRsp { err_code = 0, my_game_id = 2, snapshot = new RoomSnapshot { room_id = 6 } }.Serialize()));
++        var pings = new Dictionary<int, int>();
++        client.PingUpdated = (id, ms) => pings[id] = ms;
++        client.Update(0.01);
++        var pingReq = new PingReqPacket();
++        bool sentPing = rec.Sent.Count == 1 && rec.Sent[0].cmd == BattleCmd.Ping && pingReq.TryRead(rec.Sent[0].data, 0, rec.Sent[0].data.Length) && pingReq.ClientTimeMs == 1000;
++        now = 1080;
++        var ntf = new PingNtfPacket { Seq = pingReq.Seq, ClientTimeMs = pingReq.ClientTimeMs, PlayerCount = 2 };
++        ntf.GameIds[0] = 1; ntf.RttMs[0] = 55; ntf.GameIds[1] = 2; ntf.RttMs[1] = 999;
++        var ntfBytes = new byte[PingNtfPacket.SizeOf(2)];
++        ntf.Write(ntfBytes, 0);
++        client.HandleMessage(BattleCmd.PingNtf, Seg(ntfBytes));
++        Check(sentPing && client.MyGameId == 2 && client.RoomId == 6 && pings.Count == 2 && pings[2] == 80 && pings[1] == 55,
++            $"进房后发 2012；2013 回来：本机延迟 {pings.GetValueOrDefault(2)}ms (按回传时间算，不用表中自己的值)，对方 {pings.GetValueOrDefault(1)}ms (表中的值)");
++
++        // 开局前到达的 2005 不确认，开局后重发的同一包正常接收
++        client.HandleMessage(BattleCmd.Frames, Seg(Frames(0, 1, 3, 2)));
++        Check(client.EarlyFramePackets == 1 && client.ContiguousFrame == 0, "开局 (2003) 前到达的 2005：丢弃且不确认 (服务器会按 ack 落后重发)");
++        client.HandleMessage(BattleCmd.GameStart, Seg(new GameStartNtf { room_id = 6 }.Serialize()));
++        client.HandleMessage(BattleCmd.Frames, Seg(Frames(0, 1, 3, 2)));
++        client.Update(1.0 / 30);
++        Check(client.ContiguousFrame == 3 && executed.SequenceEqual(new uint[] { 1 }) && client.PlayerCount == 2, $"开局后收到重发：已连续 {client.ContiguousFrame} 帧，执行 [{string.Join(",", executed)}]");
++
++        // 2004：捎带已连续收到的确认帧号；非法方向归一化为无方向；服务器 ack 后裁剪冗余
++        rec.Sent.Clear();
++        client.CaptureLocalInput = (f, input) => { input.JoyStickDir = 42; input.Buttons = ButtonMask.Attack; };
++        client.Update(1.0 / 30);
++        var pkt = new InputPacket();
++        var last = rec.Sent.Last(s => s.cmd == BattleCmd.Input);
++        pkt.TryRead(last.data, 0, last.data.Length);
++        Check(pkt.AckFrame == 3 && pkt.FirstFrame == 1 && pkt.Count == (int)client.Core.LastInputFrame && pkt.Joysticks[pkt.Count - 1] == JoystickDir.None && pkt.Buttons[pkt.Count - 1] == ButtonMask.Attack,
++            $"2004：ackFrame {pkt.AckFrame}，帧 {pkt.FirstFrame}..{pkt.LastFrame} (全部未确认)，非法方向 42 归一化为 255");
++        client.HandleMessage(BattleCmd.Frames, Seg(Frames(2, 4, 1, 2)));
++        rec.Sent.Clear();
++        client.Update(1.0 / 30);
++        last = rec.Sent.Last(s => s.cmd == BattleCmd.Input);
++        pkt.TryRead(last.data, 0, last.data.Length);
++        Check(client.InputAck == 2 && pkt.FirstFrame == 3 && pkt.Count == 1 && pkt.AckFrame == 4,
++            $"收到 inputAck 2 后 2004 只带未确认的帧 {pkt.FirstFrame}..{pkt.LastFrame}，ackFrame {pkt.AckFrame}");
++        // 服务器超时填充：inputAck 可能超过本机已上报的最新输入，此时只带最新一帧 (服务器按迟到输入丢弃)，用于把 ackFrame 带过去
++        client.HandleMessage(BattleCmd.Frames, Seg(Frames(6, 5, 2, 2)));
++        rec.Sent.Clear();
++        client.Update(1.0 / 30);
++        last = rec.Sent.Last(s => s.cmd == BattleCmd.Input);
++        pkt.TryRead(last.data, 0, last.data.Length);
++        Check(client.InputAck == 6 && client.Core.LastInputFrame == 4 && pkt.FirstFrame == 4 && pkt.Count == 1 && pkt.AckFrame == 6,
++            $"inputAck 6 超过本机最新输入 {client.Core.LastInputFrame}：2004 只带最新一帧 {pkt.FirstFrame}，ackFrame {pkt.AckFrame}");
++
++        // 2014：只在 LOGIC_FPS 的整数倍帧上报，本帧哈希不可用时不报
++        var reports = new List<uint>();
++        var rec2 = new Recorder();
++        var c2 = new LockstepClient { Channel = rec2 };
++        c2.StateHash = (uint frame, out ulong hash) => { hash = frame * 7UL; return frame != 60; };
++        c2.HandleMessage(BattleCmd.GameStart, Seg(Array.Empty<byte>()));
++        c2.HandleMessage(BattleCmd.Frames, Seg(Frames(0, 1, 64, 2)));
++        c2.HandleMessage(BattleCmd.Frames, Seg(Frames(0, 65, 64, 2)));
++        for (int i = 0; i < 200; i++) c2.Update(1.0 / 30);
++        foreach (var s in rec2.Sent.Where(s => s.cmd == BattleCmd.StateHash))
++        {
++            var r = StateHashReport.Deserialize(s.data);
++            if (r.hash == r.frame_id * 7UL) reports.Add(r.frame_id);
++        }
++        Check(c2.Core.CurrentFrameId == 128 && reports.SequenceEqual(new uint[] { 30, 90, 120 }), $"执行到 {c2.Core.CurrentFrameId} 帧，2014 上报帧 [{string.Join(",", reports)}] (第 60 帧哈希不可用跳过)");
++
++        // InjectFrame 拷贝内容
++        var c3 = new LockstepClient();
++        RoomFrame got = null;
++        byte joyAtExec = 0;
++        c3.ExecuteFrame = f => { got = f; joyAtExec = f.InputFrames[1].JoyStickDir; };
++        c3.StartGame();
++        var src = new RoomFrame { FrameId = 1, PlayerCount = 1, InputFrames = new Dictionary<byte, InputFrame> { [1] = new InputFrame { FrameId = 1, JoyStickDir = 3 } } };
++        c3.InjectFrame(src);
++        src.InputFrames[1].JoyStickDir = 5;
++        c3.Update(1.0 / 30);
++        Check(got != null && got != src && joyAtExec == 3, "InjectFrame 拷贝内容 (调用方随后改动不影响)");
++
++        // 控制消息解析失败计数，不抛出
++        int before = client.InvalidPackets;
++        client.HandleMessage(BattleCmd.LineupNtf, Seg(new byte[] { 0x0A, 0x05, 0x01 }));
++        client.HandleMessage(BattleCmd.Frames, Seg(new byte[] { 1, 2, 3 }));
++        Check(client.InvalidPackets == before + 2, "截断的 2011 与 2005 计为非法包，不抛出");
++    }
++
++    // ============== 14. 战斗服地址 ==============
++
++    static void Endpoints()
++    {
++        (string text, bool ok, string host, ushort port)[] cases =
++        {
++            ("1.2.3.4:7777", true, "1.2.3.4", 7777),
++            (" 10.0.0.1:8000 ", true, "10.0.0.1", 8000),
++            ("[::1]:9000", true, "::1", 9000),
++            ("battle.example:65535", true, "battle.example", 65535),
++            ("1.2.3.4", false, null, 0),
++            ("1.2.3.4:0", false, null, 0),
++            ("1.2.3.4:70000", false, null, 0),
++            ("1.2.3.4:+80", false, null, 0),
++            ("::1:9000", false, null, 0),
++            (":9000", false, null, 0),
++            ("[::1]9000", false, null, 0),
++        };
++        int bad = 0;
++        foreach (var c in cases)
++        {
++            bool ok = BattleEndpoint.TryParse(c.text, out string host, out ushort port);
++            if (ok != c.ok || (ok && (host != c.host || port != c.port))) { bad++; Console.WriteLine($"    不符: '{c.text}' -> {ok} {host}:{port}"); }
++        }
++        Check(bad == 0, $"解析 {cases.Length} 种写法 (IPv4、域名、[IPv6]、空白、缺端口、端口越界、符号、未加括号的 IPv6)");
++        bool used = BattleEndpoint.Resolve("", "9.9.9.9", 5001, out string h1, out ushort p1, out string e1);
++        bool used2 = BattleEndpoint.Resolve("bad", "9.9.9.9", 5001, out string h2, out ushort p2, out string e2);
++        bool used3 = BattleEndpoint.Resolve("8.8.8.8:6000", "9.9.9.9", 5001, out string h3, out ushort p3, out string e3);
++        Check(!used && h1 == "9.9.9.9" && p1 == 5001 && e1 == null && !used2 && h2 == "9.9.9.9" && e2 != null && used3 && h3 == "8.8.8.8" && p3 == 6000 && e3 == null,
++            "game_udp_addr 为空回退网关地址 (无告警)，格式错误回退并给出告警，有效时使用它");
++    }
++
++    // ============== 15. kcp2k 真实回环：KcpBattleChannel ↔ KcpServer ==============
++
++    static void KcpLoopback()
++    {
++        Log.Info = _ => { };
++        Log.Warning = _ => { };
++        var serverGot = new List<(int conn, ushort cmd, byte[] data, KcpChannel channel)>();
++        var serverConnected = new List<int>();
++        KcpServer server = null;
++        server = new KcpServer(
++            id => serverConnected.Add(id),
++            (id, message, channel) =>
++            {
++                BattleEnvelope.TryUnpack(message, out ushort cmd, out ArraySegment<byte> payload);
++                serverGot.Add((id, cmd, payload.ToArray(), channel));
++            },
++            id => { },
++            (id, error, reason) => { },
++            BattleNetConfig.CreateKcpConfig());
++        server.Start(0);
++        ushort port = (ushort)((IPEndPoint)server.LocalEndPoint).Port;
++
++        var channel = new KcpBattleChannel();
++        var clientGot = new List<(ushort cmd, byte[] data)>();
++        int connectedEvents = 0;
++        var disconnects = new List<string>();
++        channel.Connected += () => connectedEvents++;
++        channel.MessageReceived += (cmd, payload) => clientGot.Add((cmd, payload.ToArray()));
++        channel.Disconnected += reason => disconnects.Add(reason);
++        channel.Connect("127.0.0.1", port);
++
++        // 握手前：可靠消息排队，不可靠消息丢弃
++        channel.Send(BattleCmd.EnterRoom, Seg(new EnterRoomReq { room_id = 3, logic_version = "1" }.Serialize()));
++        channel.Send(BattleCmd.Input, Seg(new byte[] { 1, 2, 3 }));
++        channel.Send(BattleCmd.PlayerReady, Seg(new PlayerReadyReq { room_id = 3 }.Serialize()));
++
++        bool Pump(Func<bool> until, int ms)
++        {
++            var sw = Stopwatch.StartNew();
++            while (sw.ElapsedMilliseconds < ms)
++            {
++                channel.Tick();
++                server.Tick();
++                if (until()) return true;
++                Thread.Sleep(1);
++            }
++            return false;
++        }
++
++        bool connected = Pump(() => channel.IsConnected && serverGot.Count >= 2, 3000);
++        Check(connected && connectedEvents == 1 && serverGot.Count == 2 && serverGot[0].cmd == BattleCmd.EnterRoom && serverGot[1].cmd == BattleCmd.PlayerReady
++            && serverGot.All(g => g.channel == KcpChannel.Reliable) && channel.UnreliableDropped == 1 && EnterRoomReq.Deserialize(serverGot[0].data).room_id == 3,
++            $"握手完成后按序发出排队的可靠消息 (2001、2002)，握手前的 2004 丢弃 {channel.UnreliableDropped} 条");
++
++        int conn = serverConnected.Single();
++        serverGot.Clear();
++        var big = new LineupReq { room_id = 3 };
++        for (int i = 0; i < 400; i++) big.members.Add(new LineupMember { character_id = 90000 + i, secret = "scroll_" + i });
++        byte[] bigBytes = big.Serialize();
++        var input = new InputPacket { AckFrame = 9, FirstFrame = 10, Count = 3 };
++        var inputBytes = new byte[InputPacket.SizeOf(3)];
++        input.Write(inputBytes, 0);
++        channel.Send(BattleCmd.Input, Seg(inputBytes));
++        channel.Send(BattleCmd.Lineup, Seg(bigBytes));
++        channel.Send(BattleCmd.Ping, Seg(new byte[PingReqPacket.Size]));
++        bool got = Pump(() => serverGot.Count >= 3, 3000);
++        var lineupMsg = serverGot.FirstOrDefault(g => g.cmd == BattleCmd.Lineup);
++        Check(got && serverGot.Where(g => g.cmd == BattleCmd.Input || g.cmd == BattleCmd.Ping).All(g => g.channel == KcpChannel.Unreliable)
++            && lineupMsg.channel == KcpChannel.Reliable && lineupMsg.data.SequenceEqual(bigBytes) && serverGot.First(g => g.cmd == BattleCmd.Input).data.SequenceEqual(inputBytes),
++            $"2004 / 2012 走不可靠通道，2010 走可靠通道 ({bigBytes.Length} 字节，分片后完整送达)；消息边界保持，无长度前缀");
++
++        byte[] frames = Frames(12, 1, 64, 2);
++        server.Send(conn, Seg(Envelope(BattleCmd.Frames, frames)), KcpChannel.Unreliable);
++        server.Send(conn, Seg(Envelope(BattleCmd.GameStart, new GameStartNtf { room_id = 3 }.Serialize())), KcpChannel.Reliable);
++        bool down = Pump(() => clientGot.Count >= 2, 3000);
++        Check(down && clientGot.Any(g => g.cmd == BattleCmd.Frames && g.data.SequenceEqual(frames)) && clientGot.Any(g => g.cmd == BattleCmd.GameStart),
++            $"服务器下发 2005 ({frames.Length} 字节，64 帧) 与 2003 到达客户端");
++
++        server.Disconnect(conn);
++        bool dropped = Pump(() => disconnects.Count > 0, 3000);
++        Check(dropped && !channel.IsConnected && !channel.IsActive, $"服务器断开连接：客户端收到 Disconnected ({disconnects.FirstOrDefault()})");
++
++        // 本端主动断开不触发 Disconnected
++        var channel2 = new KcpBattleChannel();
++        int events2 = 0;
++        channel2.Disconnected += _ => events2++;
++        channel2.Connect("127.0.0.1", port);
++        var sw2 = Stopwatch.StartNew();
++        while (!channel2.IsConnected && sw2.ElapsedMilliseconds < 3000) { channel2.Tick(); server.Tick(); Thread.Sleep(1); }
++        bool c2 = channel2.IsConnected;
++        channel2.Disconnect();
++        for (int i = 0; i < 20; i++) { server.Tick(); Thread.Sleep(1); }
++        Check(c2 && events2 == 0 && !channel2.IsActive, "本端主动 Disconnect：不触发 Disconnected");
++        server.Stop();
++
++        Check(BattleNetConfig.CreateKcpConfig().Mtu == 1200 && BattleNetConfig.CreateKcpConfig().Timeout == 10000 && BattleNetConfig.CreateKcpConfig().Interval == 10
++            && BattleNetConfig.CreateKcpConfig().FastResend == 2 && BattleNetConfig.CreateKcpConfig().NoDelay && !BattleNetConfig.CreateKcpConfig().CongestionWindow,
++            "kcp2k 配置：Mtu 1200、NoDelay、Interval 10、FastResend 2、无拥塞窗口、Timeout 10000");
++    }
++
++    public static void Run(Action<bool, string> check)
++    {
++        _check = check;
++        Console.WriteLine("== 11. 单机回环：LockstepClient + 本地服务器 与原 LockstepManager + 原虚拟网络逐帧一致 ==");
++        foreach (int seed in new[] { 1, 2, 3 }) CompareOffline(seed);
++        OfflineAllocations();
++
++        Console.WriteLine("== 12. 联机端到端：两个 LockstepClient + 最小战斗服 (含进房、阵容、开局、延迟、哈希、结果) ==");
++        RunOnline(1, 0, 30, 5, 0, 0, 1200);
++        RunOnline(2, 0.2, 80, 30, 0.05, 0.02, 1200);
++        RunOnline(3, 0.4, 120, 50, 0.1, 0.05, 900);
++
++        Console.WriteLine("== 13. 客户端细节：进房、延迟、开局前的帧、2004 冗余与 ack、2014、InjectFrame ==");
++        ClientDetails();
++
++        Console.WriteLine("== 14. 战斗服地址 (1007 game_udp_addr) ==");
++        Endpoints();
++
++        Console.WriteLine("== 15. kcp2k 真实回环：KcpBattleChannel ↔ KcpServer ==");
++        KcpLoopback();
++    }
++}
+diff --git a/Tests/LogicTests/Protocol/Protocol.csproj b/Tests/LogicTests/Protocol/Protocol.csproj
+index c93b2bd..98b0dc3 100644
+--- a/Tests/LogicTests/Protocol/Protocol.csproj
++++ b/Tests/LogicTests/Protocol/Protocol.csproj
+@@ -2,6 +2,6 @@
+   <Import Project="../LogicSources.props" />
+   <PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
+   <ItemGroup>
+-    <Compile Include="ProtocolTest.cs;ReferenceLockstep.cs" />
++    <Compile Include="ProtocolTest.cs;ReferenceLockstep.cs;ClientScenes.cs" />
+   </ItemGroup>
+ </Project>
+diff --git a/Tests/LogicTests/Protocol/ProtocolTest.cs b/Tests/LogicTests/Protocol/ProtocolTest.cs
+index b95b7ea..5a829af 100644
+--- a/Tests/LogicTests/Protocol/ProtocolTest.cs
++++ b/Tests/LogicTests/Protocol/ProtocolTest.cs
+@@ -534,6 +534,8 @@ static int Main()
+             Check(LobbyCmd.Login == 1001 && LobbyCmd.MatchGameNtf == 1007 && LobbyCmd.GetOnlineCount == 1009, "命令号与 lobby-api.md 一致");
+         }
+ 
++        ClientScenes.Run(Check);
++
+         Console.WriteLine(_fail == 0 ? "全部通过" : $"失败 {_fail} 项");
+         return _fail == 0 ? 0 : 1;
+     }
+-- 
+2.43.0
+
