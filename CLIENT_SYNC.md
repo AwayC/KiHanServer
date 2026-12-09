@@ -340,3 +340,18 @@
   - `Replays/` 加入客户端 `.gitignore`。
   - Unity 验证：打开 `recordReplay`，先执行 `KiHan/服务器/导出逻辑数据包` (M-009)，再打一局人机 3v3 到结算并退出，确认日志「回放已保存」。
   - 把该 `.khrp` 和同一时刻导出的 `logic_data.json` 一起交给服务端，作为黄金回放。可以的话再录一局联机。
+
+## M-013 协议文档对齐 (game_api.md / client-api.md / lobby-api.md)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-013.patch
+- 类型: 协议
+- 文件: 修改 `Assets/Scripts/Managers/Network/game_api.md`、`Assets/Scripts/Managers/Network/client-api.md`、`Assets/Scripts/Managers/Network/lobby-api.md`
+- 原因: 文档已过期 (仍写服务器按 33ms 推帧、2004 为 protobuf 包装的 6 字节、2005 为 RoomFrameUpdate、战斗走网关 9 字节头 + KCP 字节流)，与客户端代码和 M-006~M-012 的新协议不一致。
+- 行为变化: 无 (只改文档)。
+  - `game_api.md` 按代码重写：
+    - 错误码 -3005；kcp2k 直连拓扑与配置；两个通道的划分与 `[CmdID u16 BE][Payload]` 封包。
+    - 2001 新字段；2004 / 2005 / 2012 / 2013 字节布局；2007 新字段与 reason；2014。
+    - 客户端驱动时钟 (输入延迟、停等、追帧)；确认帧合成与超时填充；掉线；服务器权威校验与回放。
+  - `client-api.md` 第 3 节改为战斗 kcp2k 通道说明，鉴权 JSON 中 conn_id / key / udp_port 的用途更新。
+  - `lobby-api.md` 1007 增加 `game_udp_addr`；通道说明只保留 WebSocket。
+- 验证: 文档中的字段号、字节布局、常量逐项对照 `GameMessages.cs`、`LobbyMessages.cs`、`Battle/BattlePackets.cs`、`Battle/BattleProtocol.cs`；UTF-8 无 BOM、LF。
+- 客户端侧要做: 直接 apply。
