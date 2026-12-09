@@ -135,3 +135,36 @@
   - uint32 / uint64 / bool 往返正确。
   - `run_all.sh`：Combat 2 项已知失败，其余通过 (含 netstandard2.1 编译检查)。
 - 客户端侧要做: 直接 apply (纯 C#，无新增 Unity 资源)。注意：收到格式错误的包时 `Deserialize` 现在会抛异常，原来是静默解析出错误值。
+
+## M-007 共享战斗协议 Battle/ (P5)：帧包编解码、冗余窗口与 ack、帧同步核心、2001~2014 消息
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-007.patch
+- 类型: 协议
+- 文件:
+  - 新增 `Assets/Scripts/Managers/Network/Battle/BattleProtocol.cs`、`BattlePackets.cs`、`FrameRedundancy.cs`、`LockstepCore.cs`、`PingTracker.cs` (需在 Unity 生成 .meta，含 `Battle` 目录)
+  - 修改 `Assets/Scripts/Managers/Network/GameMessages.cs`、`Assets/Scripts/Game/GameConfig.cs`
+  - 修改 `Tests/LogicTests/LogicSources.props`、`Tests/LogicTests/Protocol/Protocol.csproj`、`Tests/LogicTests/Protocol/ProtocolTest.cs`
+  - 新增 `Tests/LogicTests/Protocol/ReferenceLockstep.cs`
+- 原因: Unity 客户端、无头客户端、服务器三方共用同一份协议代码 (任务第四节)；无头客户端必须与 `LockstepManager` 的节奏逐条一致，所以把节奏抽成纯 C# 核心共用。
+- 行为变化: 本条只新增共享代码，Unity 客户端的网络行为不变 (P6 / M-009 才切换)。
+  - 外层：每条消息 `[CmdID u16 BE][Payload]`，不加长度前缀。可靠通道：2001~2003、2006~2011、2014；不可靠通道：2004、2005、2012、2013 (`BattleCmd.IsUnreliable`)。
+  - 2004 (C→S，大端)：`[ackFrame u32][firstFrame u32][count u8 1..32] count × [Joystick u8][Buttons u8]`。解码校验：长度与 count 一致、count 1..32、firstFrame ≥ 1、帧号不溢出；摇杆合法值 {0..7, 255} (`InputPacket.IsValidJoystick`)。
+  - 2005 (S→C，大端)：`[inputAck u32][firstFrame u32][count u8 1..64][playerCount u8] count × playerCount × [Joystick u8][Buttons u8]`，按 game_id 1..playerCount 排列。
+  - 2012：`[seq u32][clientTimeMs u32][myRttMs u16]`。2013：`[seq u32][clientTimeMs u32 原样回传][playerCount u8] × [gameId u8][rttMs u16]`。
+  - kcp2k 参数 (`BattleNetConfig.CreateKcpConfig`)：Mtu 1200、NoDelay、Interval 10、FastResend 2、CongestionWindow 关、Timeout 10000 ms、仅 IPv4；默认 MaxInputLead = LOGIC_FPS、FrameWaitTimeoutMs = 200、重发间隔 33 ms、Ping 间隔 500 ms、哈希上报间隔 LOGIC_FPS 帧。
+  - 冗余：`InputSendWindow` 每步发「服务器 inputAck + 1」到最新输入，最多 32 帧，最旧的优先；全部已确认时只带最新一帧，用来携带 ackFrame。`ConfirmedFrameReceiver` 按帧号去重，记录已连续收到的帧号作为 ackFrame，乱序窗口 256 帧。`ConfirmedFrameLog` 是服务器的确认帧历史，用于组 2005 分包、校验器和回放。`PingTracker` 做整数毫秒 EWMA，处理 u32 回绕。
+  - `LockstepCore`：`LockstepManager` 节奏的逐条转写 (1/30 秒累加器、输入延迟、确认帧未到停等、积压 > 2 帧追帧且每步最多 3 帧、单次最多 4 步、落后过多丢弃时间)。采样 / 每步发包 / 执行改为回调；新增追帧次数与丢弃时间次数统计。
+  - 消息 (protobuf)：
+    - 2001 `EnterRoomReq` 新增 `uint32 conn_id = 2; uint32 conn_key = 3; string logic_version = 4; string data_hash = 5;`；2007 `GameOverNtf` 新增 `int32 winner_game_id = 3; int32 reason = 4;`。
+    - 新增 2014 `StateHashReport { uint32 frame_id = 1; uint64 hash = 2; }`，错误码 `-3005 GAME_ERR_VERSION_MISMATCH`，结束原因 `GameOverReason` (0 正常 / 1 对方掉线 / 2 超时强制结束)。
+    - 2001~2014 全部消息补齐双向编解码 (服务器与无头客户端共用)；新字段为空时旧编码逐字节不变。
+  - `GameConfig.LOGIC_VERSION = "1"`：会改变逻辑结果的改动必须递增它。`BattleIdentity` 提供逻辑版本与数据包哈希 (`DataHash` 由加载数据的一方设置，见 P2)。
+  - kcp2k V1.41 源码与 `Battle/` 加入 `LogicSources.props`：netstandard2.1 编译检查覆盖，`KiHan.Logic` 供服务器与无头客户端引用。
+- 验证: `Protocol` 场景 5~9：
+  - 消息往返 (含 uint32 > 2^31、uint64 最大值、character_id 0 的成员)，新字段为空时编码与基线相同。
+  - 帧包字节布局与往返，非法包 (长度、count 0 / 33、firstFrame 0、帧号溢出、playerCount 0) 拒绝。
+  - 冗余窗口：最旧 32 帧优先、ack 只增不减、ack 越过最新输入。接收：乱序 / 重复 / 越界 / 环形复用。延迟：间隔、平滑、u32 回绕、无效回包。
+  - `LockstepCore` 与逐行转写的基线 `LockstepManager` (`ReferenceLockstep`) 在随机帧间隔 (含 0.2 / 1.5 秒卡顿)、随机乱序重复到达、中途停止重开下，4 组种子逐事件 (采样帧号、执行帧号) 一致，插值进度与停等计数逐次一致。
+  - 端到端：两个客户端 (`LockstepCore` + 冗余窗口 + 接收) 经最小中继、双向损伤链路。丢包 20% / 延迟 80±30ms / 乱序 5% / 重复 2% 打 1800 帧，0% 丢包打 900 帧，丢包 50% / 延迟 150±80ms 打 600 帧：双方按序执行全部帧，与服务器日志一致，输入无丢失，无非法包。
+  - 已知现象 (客户端设计，不是本条引入)：输入延迟固定 2 帧时，同时在途最多约 3 帧。往返延迟约 160 ms 时有效帧率约 19 帧/秒，对局变成慢动作 (上例 1800 帧用了 151 秒)。
+  - `run_all.sh`：Combat 2 项已知失败，其余通过 (含 netstandard2.1 编译检查)。
+- 客户端侧要做: 直接 apply，之后在 Unity 生成 `Battle` 目录与 5 个新文件的 .meta。Unity 网络行为在 M-009 (P6) 切换前不变。
