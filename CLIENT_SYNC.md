@@ -109,3 +109,29 @@
   - 若 xLua 生成代码里包含 `BattleManager` 的包装 (XLuaGenConfig 列了该类型)，重新执行 Generate Code。
   - Unity 验证：训练场、换人 / 换秘卷重开、人机 3v3 换人 (视图对齐、HUD 重新绑定)、联机结算上报。
   - 客户端 apply 前后用同一黄金回放复核 (P7 录制的回放逐帧哈希不变)。
+
+## M-006 Protobuf 工具：跳过未知字段、uint32 / uint64、截断报错
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-006.patch
+- 类型: 协议
+- 文件:
+  - 修改 `Assets/Scripts/Managers/Network/ProtoUtil.cs`、`Assets/Scripts/Managers/Network/GameMessages.cs`、`Assets/Scripts/Managers/Network/LobbyMessages.cs`
+  - 修改 `Tests/LogicTests/LogicSources.props`、`Tests/LogicTests/run_all.sh`、`Tests/LogicTests/run_all.ps1`、`.agents/testing.md`
+  - 新增 `Tests/LogicTests/Protocol/Protocol.csproj`、`Tests/LogicTests/Protocol/ProtocolTest.cs`
+- 原因:
+  - 本次协议要在 2001 / 2007 / 1007 上新增字段，并新增 uint64 字段 (2014 哈希)。
+  - 基线 `ProtoReader` 不跳过不认识的字段：读到新增字段时把字段值当成下一个 tag，后面全部错位。
+  - 截断数据也不报错，静默得到错误的值。服务器解析的是不可信数据，必须能识别非法包。
+  - 服务器与无头客户端要复用同一份消息定义，所以协议源码加入 `LogicSources.props` (`KiHan.Logic` 与 netstandard2.1 编译检查都覆盖)。
+- 行为变化:
+  - 编码不变：现有消息的输出逐字节相同 (用基线 `ProtoUtil` 编译同一组消息对比)。
+  - 新增 `WriteUInt32` / `WriteUInt64` / `WriteBool` / `WriteMessageAlways`、`ReadUInt32` / `ReadUInt64` / `ReadBool`、`SkipField(wireType)` (varint / 64 位 / 长度前缀 / 32 位)。
+  - 全部现有消息的解码循环在最后加 `else reader.SkipField(wireType)`。
+  - 数据截断、长度越界、varint 超过 10 字节、group / 非法 wire type、字段号 0 时抛 `InvalidDataException` (基线为静默返回错误值)。
+  - `ProtoReader(null)` 视为空数据。
+- 验证: `Protocol` 场景 1~4：
+  - 编码与基线一致 (`EnterRoomReq` / 负数 int32 的 `GameOverReq` / `EmojiReq`)。
+  - 各 wire type 的未知字段 (含嵌套消息内) 被跳过，已知字段正确；`GameOverNtf` 带新增字段 3 / 4 时旧字段正确。
+  - 5 类非法数据抛 `InvalidDataException`；空 payload 得到默认值。
+  - uint32 / uint64 / bool 往返正确。
+  - `run_all.sh`：Combat 2 项已知失败，其余通过 (含 netstandard2.1 编译检查)。
+- 客户端侧要做: 直接 apply (纯 C#，无新增 Unity 资源)。注意：收到格式错误的包时 `Deserialize` 现在会抛异常，原来是静默解析出错误值。
