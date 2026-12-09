@@ -357,7 +357,7 @@
 - 客户端侧要做: 直接 apply。
 
 ## M-014 修复 M-011 引入的编译错误：GatewayManager 不再实现 INetworkChannel
-- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-014.patch
+- 提交: d8e71b7            - 补丁: CLIENT_SYNC/patches/M-014.patch
 - 类型: 客户端网络 (需 Unity 验证)
 - 文件: 修改 `Assets/Scripts/Managers/Network/GatewayManager.cs`
 - 原因: M-011 给 `INetworkChannel` 增加了 `Send(ushort, ArraySegment<byte>)`，并把 `OnMessageReceived` 改为 `Action<ushort, ArraySegment<byte>>`。`GatewayManager` 也声明实现该接口，M-011 漏改了它 (当时的编译检查没有包含这个文件)，在 Unity 里会报 CS0535 / CS0738。
