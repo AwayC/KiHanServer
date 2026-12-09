@@ -182,3 +182,43 @@
   - 1001~1009 全部消息补齐双向编解码。现有方向的编码不变。
 - 验证: `Protocol` 场景 10：`MatchGameNtf` 含 / 不含 `game_udp_addr` 往返，`LoginRsp` (uid > 2^31、UTF-8 昵称、-2202)，CreateRole / MatchGame / MatchStop / GetOnlineCount / GetPlayerData / Logout 往返，命令号与 lobby-api.md 一致。`run_all.sh`：Combat 2 项已知失败，其余通过。
 - 客户端侧要做: 直接 apply。
+
+## M-009 逻辑数据包导出 + 纯 C# 加载器 + data_hash (P2)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-009.patch
+- 类型: 数据
+- 文件:
+  - 新增 `Assets/Scripts/Game/Data/LogicDataPack.cs`、`Assets/Scripts/Game/Data/LogicDtoDump.cs` (需在 Unity 生成 .meta，含 `Data` 目录)
+  - 新增 `Assets/Editor/Server/LogicDataExporter.cs` (需在 Unity 生成 .meta，含 `Server` 目录)
+  - 修改 `Assets/Editor/Build/BundleBuilder.cs`
+  - 修改 `Tests/LogicTests/LogicSources.props`、`Tests/LogicTests/run_all.sh`、`Tests/LogicTests/run_all.ps1`、`.agents/testing.md`
+  - 新增 `Tests/LogicTests/Data/Data.csproj`、`Tests/LogicTests/Data/DataTest.cs`
+- 原因: 角色数据在 ScriptableObject (`CharacterManifest` / `AnimationFrameData` / `CharacterSpriteLibrary` / 两张注册表) 和 JsonUtility 解析的 JSON 里，服务器与无头客户端没有 Unity 资源系统。要用与客户端完全相同的数据构建模板，并且能证明两端数据一致 (data_hash)。
+- 行为变化: 逻辑无变化 (加载器还原同样的对象图后由 `CharacterFactory.BuildTemplate` 原样构建)。
+  - 数据包 (`LogicDataPack`，JsonUtility 紧凑 JSON，UTF-8 无 BOM)，DTO 只含整数 / 字符串 / 布尔 / 下标：
+    - 帧库：帧名、锚点、受击盒 / 攻击盒 (中心、尺寸、纵深、标签)。
+    - 动画：资源名 (animKey)、AnimName、帧库下标、步 (帧下标、时长)。
+    - 角色：id、资源名、显示名、暴击率 / 倍率、基础包下标、actions / skills / spawns / buffs 原文及是否存在、动画下标 (保持清单顺序与空引用)。
+    - 注册表：顺序、启用、角色下标。秘卷：id、名称、CD、Buff 配置。
+    - 不含表现资源 (Sprite / 模型 / 特效 / 资源表)。
+  - `data_hash` = 数据包字节的 FNV-1a 64 (16 位小写十六进制)。同样的数据导出同样的字节 (`source` 不含时间)。
+  - 解析一致性检查：
+    - 导出时用 Unity 真实 JsonUtility 解析每个配置，记下 DTO 规范化转储 (`LogicDtoDump`：全部实例字段按名字排序，浮点按位，Unity 数学类型按分量) 的哈希；秘卷 Buff 记 Unity 资源反序列化结果的转储哈希。
+    - 加载时用本端解析重算，不一致记入 `LogicDataSet.Problems`。服务器据此拒绝把校验器用于裁决，防止替身与 Unity 的语义差异造成误判。
+  - 加载器 `LogicDataSet.Load / Install / PreloadTemplates`：注入两张注册表 (M-003 的 `SetInstance`)、设置 `BattleIdentity.DataHash`、预加载全部模板 (服务器启动后只读)。拒绝 BOM、未知格式、下标越界；导出时的逻辑版本与本端不同也记入问题。
+  - 秘卷图标不进数据包：它只决定秘卷技能的图标 key (表现)，加载后无头环境的该 key 保持角色自己的。
+  - Unity 侧：
+    - 菜单 `KiHan/服务器/导出逻辑数据包` 与命令行 `-executeMethod KiHan.Editor.LogicDataExporter.ExportBatch [-logicDataOut 目录]`，写出 `ServerData/logic_data.json` (另按哈希留档)。导出后用真实 JsonUtility 重新加载自检；命令行有问题时退出码 1。
+    - `BundleBuilder.Build` 开头更新 `Assets/AssetPackages/Res/Config/LogicDataHash.txt`，哈希随 AB 包下发，热更新数据时一起更新。
+    - `LogicDataHash.Resolve()`：编辑器内按当前数据现场计算，打包后读该资源。
+- 验证: `Data` 场景 1~4：
+  - 开发角色包导出两次字节相同 (85577 字节)；结构正确 (3 角色、基础包下标、35 段动画、秘卷)。
+  - 加载无问题，`data_hash` = `863441354ec466b5`。3 个角色的模板 (动作 / 技能 / 生成物 / Buff / 暴击 / 查克拉 / 动画步 / 判定盒 / 锚点) 转储与直接构造逐字一致。
+  - 3v3 人机对打 3004 帧逐帧状态哈希一致，最终 `d2b844165fa4b275` (与 M-005 同一场景相同)。
+  - 篡改转储哈希时报告具体角色与文件；JSON 只改空白时解析一致但 `data_hash` 改变；逻辑版本不同时报告；BOM / 空数据 / 未知格式 / 下标越界拒绝。
+  - 编辑器脚本用 UnityEditor 签名替身在 `UNITY_EDITOR` 下编译 0 错误 0 警告。
+  - `run_all.sh`：Combat 2 项已知失败，其余通过。
+- 客户端侧要做: apply 后需 Unity 处理。
+  - 生成新目录与新文件的 .meta。
+  - Unity 验证：执行 `KiHan/服务器/导出逻辑数据包`，自检通过 (0 项问题)；构建 AB 后 `Res/Config/LogicDataHash.txt` 与导出的 data_hash 一致。
+  - 把 `ServerData/logic_data.json` 交给服务端 (正式验收必须用它)。
+  - 自检若报告问题，说明 JsonUtility 替身与 Unity 在该数据上的解析不同，把问题列表反馈给服务端修替身。
