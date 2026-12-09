@@ -355,3 +355,17 @@
   - `lobby-api.md` 1007 增加 `game_udp_addr`；通道说明只保留 WebSocket。
 - 验证: 文档中的字段号、字节布局、常量逐项对照 `GameMessages.cs`、`LobbyMessages.cs`、`Battle/BattlePackets.cs`、`Battle/BattleProtocol.cs`；UTF-8 无 BOM、LF。
 - 客户端侧要做: 直接 apply。
+
+## M-014 修复 M-011 引入的编译错误：GatewayManager 不再实现 INetworkChannel
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-014.patch
+- 类型: 客户端网络 (需 Unity 验证)
+- 文件: 修改 `Assets/Scripts/Managers/Network/GatewayManager.cs`
+- 原因: M-011 给 `INetworkChannel` 增加了 `Send(ushort, ArraySegment<byte>)`，并把 `OnMessageReceived` 改为 `Action<ushort, ArraySegment<byte>>`。`GatewayManager` 也声明实现该接口，M-011 漏改了它 (当时的编译检查没有包含这个文件)，在 Unity 里会报 CS0535 / CS0738。
+- 行为变化: 无。
+  - `INetworkChannel` 作为类型只在 `LockstepManager.Init` 中使用，`GatewayManager` 从未传给它。战斗已直连战斗服 (kcp2k)，网关不再是战斗通道，所以去掉接口声明。
+  - `GatewayManager` 的公开成员 (`SendMsg`、`IsConnected`、`Action<ushort, byte[]> OnMessageReceived` 等) 原样保留。`LobbyManager` 订阅的 byte[] 事件与 Lua (`LoginPanel.lua` 的 `Instance` / `Connect`) 不受影响。
+- 验证: 一次性编译检查，用 M-011 时的签名替身，并加入真实的 `GatewayManager.cs` 与其依赖的 `Assets/Scripts/3rd/Kcp` (开启 unsafe，与客户端工程一致)。
+  - 修复前：报 `CS0535: 'GatewayManager' does not implement interface member 'IBattleChannel.Send(ushort, ArraySegment<byte>)'` 和 `CS0738 ... OnMessageReceived ... Action<ushort, ArraySegment<byte>>`。
+  - 修复后：与 BattleManager、GameFlow、LockstepManager、LobbyManager、INetworkChannel、KcpNetworkManager、VirtualNetworkManager 一起编译 0 错误。
+  - 该文件不在 `LogicSources.props` 中，`run_all.sh` 不受影响。
+- 客户端侧要做: 与 M-011 一起 apply (单独 apply M-011 会编译失败)。xLua 生成列表中有 `GatewayManager`，去掉接口后建议重新 Generate Code。
