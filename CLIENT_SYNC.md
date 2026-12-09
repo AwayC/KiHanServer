@@ -168,3 +168,17 @@
   - 已知现象 (客户端设计，不是本条引入)：输入延迟固定 2 帧时，同时在途最多约 3 帧。往返延迟约 160 ms 时有效帧率约 19 帧/秒，对局变成慢动作 (上例 1800 帧用了 151 秒)。
   - `run_all.sh`：Combat 2 项已知失败，其余通过 (含 netstandard2.1 编译检查)。
 - 客户端侧要做: 直接 apply，之后在 Unity 生成 `Battle` 目录与 5 个新文件的 .meta。Unity 网络行为在 M-009 (P6) 切换前不变。
+
+## M-008 大厅消息双向编解码 + 1007 新增 game_udp_addr
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-008.patch
+- 类型: 协议
+- 文件: 修改 `Assets/Scripts/Managers/Network/LobbyMessages.cs`、`Tests/LogicTests/Protocol/ProtocolTest.cs`
+- 原因:
+  - 任务第四节 1：game_server 直接起 kcp2k 监听战斗端口，匹配成功通知要告诉客户端连哪里。
+  - 服务端大厅与无头客户端复用同一份消息定义，需要另一方向的编解码 (原来 Req 只能编码、Rsp / Ntf 只能解码)。
+- 行为变化:
+  - 1007 `MatchGameNtf` 新增 `string game_udp_addr = 5;` (`ip:port`)，为空时客户端回退为网关 IP + 鉴权返回的 `udp_port` (P6 实现)。
+  - 新增 `LobbyCmd` 命令号常量、1002 `LogoutReq` / `LogoutRsp`。
+  - 1001~1009 全部消息补齐双向编解码。现有方向的编码不变。
+- 验证: `Protocol` 场景 10：`MatchGameNtf` 含 / 不含 `game_udp_addr` 往返，`LoginRsp` (uid > 2^31、UTF-8 昵称、-2202)，CreateRole / MatchGame / MatchStop / GetOnlineCount / GetPlayerData / Logout 往返，命令号与 lobby-api.md 一致。`run_all.sh`：Combat 2 项已知失败，其余通过。
+- 客户端侧要做: 直接 apply。
