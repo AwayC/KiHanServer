@@ -314,3 +314,29 @@
     - 版本不一致时收到 -3005 提示。
     - 对局中断网 10s 后提示断开。
   - 注意：kcp2k 在主线程驱动，移动端切到后台超过 10s (Timeout) 会被判掉线。原实现用后台线程收发，后台期间连接不会超时。需要后台保活时另行处理 (如 `Application.runInBackground` 或切后台提示)。
+
+## M-012 Unity 客户端录制对局回放 (P7 黄金回放)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-012.patch
+- 类型: 工具 (需 Unity 验证)
+- 文件:
+  - 新增 `Assets/Scripts/Game/Data/BattleReplayRecorder.cs` (需在 Unity 生成 .meta)
+  - 修改 `Assets/Scripts/Game/Core/BattleManager.cs`、`Assets/Scripts/Config/DebugConfig.cs` (ScriptableObject 新字段)
+  - 修改 `Tests/LogicTests/Data/DataTest.cs`、`.agents/testing.md`
+- 原因: 验收第一项需要 Unity 真实运行的一局作为基准 (阵容 + 全部确认帧 + 每帧状态哈希)，用来对拍无头逻辑与 Unity 逻辑。
+- 行为变化: 默认关闭，不影响逻辑与表现。
+  - 开启方式：`LocalDebugConfig.recordReplay = true`，或命令行参数 `-recordReplay`。
+  - 3v3 (人机对战、联机) 开局时开始录制。之后每执行一个确认帧，记录该帧输入和执行后的 `Session.ComputeStateHash()` (每帧一个)。
+  - 对局结束 (MatchFinished) 记下胜者、血量、结束帧，再录 30 帧后停止。退出战斗清理时保存为 `BattleReplay` (M-010 格式，来源 UnityClient)：编辑器写到 `工程根目录/Replays/`，打包后写到 `persistentDataPath/Replays/`，文件名 `replay_UnityClient_<房间>_<时间>.khrp`。
+  - 回放里的 data_hash：联机取进房时上报的值，人机取 `LogicDataHash.Resolve()`。
+  - 只能录逐帧连续推进的会话：有帧没有交给会话时 (如 `GameFlow.IsGameRunning` 为 false 时 OnBattleTick 直接返回)，录制失效、停止且不保存，日志给出原因。
+  - 训练场 (HpMode 可能为 Refill，无 3v3 对局) 不录。
+- 验证: `Data` 场景 7：
+  - 按 BattleManager 的做法录一局 3v3 人机：第 2784 帧结束，再录 30 帧，共 2814 帧、2814 个哈希。
+  - 落盘后重新加载，离线重放 2814 个哈希全部一致，胜者、结束帧、血量一致。
+  - 中途漏交一帧时录制失效且不保存；空阵容拒绝。
+  - `run_all.sh`：Combat 2 项已知失败，其余通过。BattleManager 用签名替身编译 0 错误。
+- 客户端侧要做: apply 后需 Unity 处理。
+  - 生成 `BattleReplayRecorder.cs.meta`。
+  - `Replays/` 加入客户端 `.gitignore`。
+  - Unity 验证：打开 `recordReplay`，先执行 `KiHan/服务器/导出逻辑数据包` (M-009)，再打一局人机 3v3 到结算并退出，确认日志「回放已保存」。
+  - 把该 `.khrp` 和同一时刻导出的 `logic_data.json` 一起交给服务端，作为黄金回放。可以的话再录一局联机。
