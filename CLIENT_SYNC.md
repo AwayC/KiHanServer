@@ -49,3 +49,15 @@
 - 行为变化: 无 (只新增编译工程与测试范围，游戏代码未改)。
 - 验证: `dotnet build KiHan.Logic.csproj` 0 警告 0 错误；`run_all.sh` Compile 0 警告 0 错误，`Headless` 新增场景 5 (代码构造清单 → `BuildTemplate` 得到 8 个动作 / 8 个动画、暴击参数取清单默认值；`CreateSpawn` 装配后 Awake 同步输入组件) 通过；Combat 仍为 2 项已知失败，其余通过。
 - 客户端侧要做: 直接 apply。根目录的 `KiHan.Logic.csproj` 不在 `Assets/` 下，Unity 不导入、不需要 `.meta`；Unity 重新生成解决方案时不会包含它，属正常。
+
+## M-003 注册表注入接口 + 代码构造的开发角色包 (DevRoster)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-003.patch
+- 类型: 数据
+- 文件:
+  - 修改 `Assets/Scripts/Config/CharacterRegistry.cs`、`Assets/Scripts/Config/SecretScrollRegistry.cs` (新增 `SetInstance`)
+  - 新增 `Tests/LogicTests/Shared/DevRoster.cs`
+  - 修改 `Tests/LogicTests/Headless/Headless.csproj`、`Tests/LogicTests/Headless/HeadlessTest.cs`
+- 原因: 无头环境没有资源系统，角色注册表与秘卷表必须由加载器构造后注入，`CharacterFactory.Create(id)` / `IsKnown` / 秘卷替换才能按角色 ID 工作；真实数据包 (P2) 到手前，用代码构造的开发角色包打通无头客户端与服务器流程。
+- 行为变化: 无。`SetInstance` 只在无头环境调用，游戏中注册表仍在首次访问时从资源加载。`DevRoster` 只在测试与服务端开发模式使用：3 个角色 (99001 近战、99002 远程、99003 以 99001 为基础包的重型) + 秘卷 `dev_scroll`，配置为 JSON 文本，走 JsonUtility + DTO.ToRuntime 与 `CharacterFactory.BuildTemplate` 的正式路径。
+- 验证: `Headless` 场景 6：注入后 3 个角色可用；近战模板 17 个动作 / 5 个技能 / 1 个生成物 / 1 个 Buff；重型继承基础包技能与生成物、普攻 1 覆盖为 80；佩戴秘卷后秘卷技能 CD 为 LOGIC_FPS×15 帧且模板不变；两个人机对打 900 帧双方掉血并产生生成物，全程无报错。`run_all.sh`：Combat 2 项已知失败，其余通过。
+- 客户端侧要做: 直接 apply (只加方法，无 Unity 资源变动)。
