@@ -23,3 +23,16 @@
 5. 客户端发布新 tag：`tools/vendor_client.sh` → 合并进主分支 (冲突以客户端为准，镜像改动在新代码上重做并在记录中写明) → 已对齐的记录标「已对齐 @<tag>」→ `git diff client-vendor -- ClientMirror` 只剩未对齐的记录 → 重跑 `run_all.sh`、`--verify-replay` 与受影响的验收项。
 
 ## 记录
+
+## M-001 Unity 替身补全：组件生命周期与 JsonUtility (P4)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-001.patch
+- 类型: 替身与工程
+- 文件:
+  - 修改 `Tests/LogicTests/Stubs/UnityStubs.cs`
+  - 新增 `Tests/LogicTests/Stubs/JsonUtilityStub.cs`、`Tests/LogicTests/Stubs/AssetStubs.cs`
+  - 新增 `Tests/LogicTests/Headless/Headless.csproj`、`Tests/LogicTests/Headless/HeadlessTest.cs`
+  - 修改 `Tests/LogicTests/run_all.sh`、`Tests/LogicTests/run_all.ps1`、`.agents/testing.md`
+- 原因: 无头客户端与服务器校验器要在没有 Unity 的进程里用 `CharacterFactory` 组装角色 (`new GameObject` + `AddComponent` + `SetActive(true)`，`CharacterObj.Awake()` 调 `SyncInputToAction()`)，并用 `JsonUtility` 解析角色配置；原替身 `AddComponent` / `SetActive` 不存在、`JsonUtility.FromJson` 返回 `default`。
+- 行为变化: 只影响替身 (不进入游戏)。`GameObject` 默认激活、`AddComponent` 返回实例并按 Unity 时机调用 `Awake` / `OnEnable`、`GetComponent` 在所属对象上查找、`Behaviour.enabled` 默认 true、`ScriptableObject.CreateInstance`、`TextAsset(string)`；`JsonUtility.FromJson / FromJsonOverwrite / ToJson` 按 Unity 序列化规则实现 (见 testing.md 二.5.5)；`Debug.Sink` 为宿主可选日志出口；新增 `KiHan.Asset.AssetManager` 替身。
+- 验证: `run_all.sh`：Compile 0 警告 0 错误；新增 `Headless` 全部通过 (生命周期 10 项、JsonUtility 字段规则与 null 规范化、`action_template.json` 经 JsonUtility 加载 8 个动作且 `onLand` 实例化为 Keep)；Combat 仍为基线的 2 项已知失败，其余通过。
+- 客户端侧要做: 直接 apply (`Tests/` 在 `Assets` 之外，不需要 `.meta`)。JsonUtility 替身与 Unity 的一致性在拿到 P2 数据包后由解析校验转储自动复核 (M-005)。
