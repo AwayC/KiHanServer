@@ -222,3 +222,32 @@
   - Unity 验证：执行 `KiHan/服务器/导出逻辑数据包`，自检通过 (0 项问题)；构建 AB 后 `Res/Config/LogicDataHash.txt` 与导出的 data_hash 一致。
   - 把 `ServerData/logic_data.json` 交给服务端 (正式验收必须用它)。
   - 自检若报告问题，说明 JsonUtility 替身与 Unity 在该数据上的解析不同，把问题列表反馈给服务端修替身。
+
+## M-010 回放格式 + 离线重放校验 (P7 / 服务器回放 / --verify-replay 共用)
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-010.patch
+- 类型: 工具
+- 文件:
+  - 新增 `Assets/Scripts/Game/Data/BattleReplay.cs` (需在 Unity 生成 .meta)
+  - 修改 `Tests/LogicTests/Data/DataTest.cs`、`.agents/testing.md`
+- 原因: 服务器每局落盘回放，无头客户端 `--verify-replay` 离线复现裁决，Unity 客户端录黄金回放 (P7)。三方必须共用同一格式与同一重放流程，否则对拍没有意义。
+- 行为变化: 无 (新增类型，不改已有逻辑)。
+  - 格式 (大端；字符串为 `[u16 字节数][UTF-8]`)：
+    ```
+    "KHRP" | u16 格式版本=1 | str logic_version | str data_hash | i32 room_id | u8 来源 (0 服务器 / 1 Unity / 2 无头) | u8 玩家数
+    玩家数 × ( u32 uid | str 昵称 | u8 阵容人数 | 人数 × ( i32 character_id | str secret ) )
+    u32 帧数 | 帧数 × 玩家数 × [Joystick u8][Buttons u8]      (帧 1 起，按 game_id 排列，与 2005 的帧布局相同)
+    u32 哈希数 | 哈希数 × ( u32 帧号 | u64 哈希 )               (帧号递增；服务器每 30 帧一个，黄金回放每帧一个)
+    i32 胜者 game_id (-1 未结束 / 0 平局) | i32 结束原因 | i32 1P 血量 | i32 2P 血量 | u32 结束帧
+    str 备注 | u64 以上全部字节的 FNV-1a 64
+    ```
+  - `ReplayVerifier.Run`：按回放阵容 `BattleSession.CreateMatch(..., HpMode.Normal)`，逐帧 Tick 并比对回放中的哈希。返回第一个不一致的帧 (期望 / 实际)、重放得到的结束帧、胜者、血量、最终哈希；可选逐帧回调。
+  - `SetFrames(ConfirmedFrameLog)` 供服务器直接写入确认帧日志；`AppendFrame(RoomFrame)` 供客户端录制。
+- 验证: `Data` 场景 5~6：
+  - 录一局 3v3 人机 (3034 帧，每帧哈希)，序列化往返字节相同，头部字段往返一致。
+  - 重放逐帧哈希 3034 个全部一致；结束帧 3004、胜者 1、血量 798/0 与现场一致。
+  - 只留每 30 帧的哈希 (服务器回放形态) 同样通过 (101 个)。
+  - `ConfirmedFrameLog` 写入的回放与录制的逐字节相同。
+  - 篡改第 500~559 帧 1P 摇杆：在第 510 帧报告不一致。改回放里的一个哈希：在该帧报告，实际值等于现场哈希。
+  - 损坏 1 位、截断、文件头、格式版本、录制帧号不连续都被拒绝。
+  - `run_all.sh`：Combat 2 项已知失败，其余通过。
+- 客户端侧要做: 直接 apply；生成 `BattleReplay.cs.meta`。
