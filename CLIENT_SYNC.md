@@ -36,3 +36,16 @@
 - 行为变化: 只影响替身 (不进入游戏)。`GameObject` 默认激活、`AddComponent` 返回实例并按 Unity 时机调用 `Awake` / `OnEnable`、`GetComponent` 在所属对象上查找、`Behaviour.enabled` 默认 true、`ScriptableObject.CreateInstance`、`TextAsset(string)`；`JsonUtility.FromJson / FromJsonOverwrite / ToJson` 按 Unity 序列化规则实现 (见 testing.md 二.5.5)；`Debug.Sink` 为宿主可选日志出口；新增 `KiHan.Asset.AssetManager` 替身。
 - 验证: `run_all.sh`：Compile 0 警告 0 错误；新增 `Headless` 全部通过 (生命周期 10 项、JsonUtility 字段规则与 null 规范化、`action_template.json` 经 JsonUtility 加载 8 个动作且 `onLand` 实例化为 Keep)；Combat 仍为基线的 2 项已知失败，其余通过。
 - 客户端侧要做: 直接 apply (`Tests/` 在 `Assets` 之外，不需要 `.meta`)。JsonUtility 替身与 Unity 的一致性在拿到 P2 数据包后由解析校验转储自动复核 (M-005)。
+
+## M-002 逻辑层类库工程 KiHan.Logic.csproj，CharacterFactory 纳入无头编译
+- 提交: (待回填)            - 补丁: CLIENT_SYNC/patches/M-002.patch
+- 类型: 替身与工程
+- 文件:
+  - 新增 `KiHan.Logic.csproj`
+  - 修改 `Tests/LogicTests/LogicSources.props` (加入 `Game/Core/CharacterFactory.cs`、`Config/CharacterManifest.cs`、`Config/CharacterRegistry.cs`、`Config/SecretScrollRegistry.cs`、`Config/PlayerLoadout.cs`)
+  - 修改 `.gitignore` (放行根目录的 `KiHan.Logic.csproj`；原规则 `*.csproj` 会忽略它)
+  - 修改 `Tests/LogicTests/Headless/HeadlessTest.cs`、`.agents/testing.md`
+- 原因: 无头客户端与服务器以 `ProjectReference` 引用同一份逻辑代码；开局按角色 ID 装配角色要用 `CharacterFactory` (模板构建、秘卷、生成物池)，它依赖角色包清单与两张注册表。
+- 行为变化: 无 (只新增编译工程与测试范围，游戏代码未改)。
+- 验证: `dotnet build KiHan.Logic.csproj` 0 警告 0 错误；`run_all.sh` Compile 0 警告 0 错误，`Headless` 新增场景 5 (代码构造清单 → `BuildTemplate` 得到 8 个动作 / 8 个动画、暴击参数取清单默认值；`CreateSpawn` 装配后 Awake 同步输入组件) 通过；Combat 仍为 2 项已知失败，其余通过。
+- 客户端侧要做: 直接 apply。根目录的 `KiHan.Logic.csproj` 不在 `Assets/` 下，Unity 不导入、不需要 `.meta`；Unity 重新生成解决方案时不会包含它，属正常。
