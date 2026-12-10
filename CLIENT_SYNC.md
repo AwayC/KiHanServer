@@ -369,3 +369,30 @@
   - 修复后：与 BattleManager、GameFlow、LockstepManager、LobbyManager、INetworkChannel、KcpNetworkManager、VirtualNetworkManager 一起编译 0 错误。
   - 该文件不在 `LogicSources.props` 中，`run_all.sh` 不受影响。
 - 客户端侧要做: 与 M-011 一起 apply (单独 apply M-011 会编译失败)。xLua 生成列表中有 `GatewayManager`，去掉接口后建议重新 Generate Code。
+
+## 对齐清单 (未对齐记录，按建议的 apply 顺序)
+
+基线 `server-base-v1`，记录 M-001 ~ M-014 均未对齐。本批没有「改变逻辑结果」的记录，`GameConfig.LOGIC_VERSION` 仍为 `"1"`。
+
+**推荐做法**：在客户端仓库 `server-base-v1` 上一次 apply 汇总补丁 `CLIENT_SYNC/patches/all-vs-server-base-v1.patch` (导出脚本已在该 tag 上 `git apply --check` 通过)，再按下表完成 Unity 侧事项。逐条 apply 时按下表顺序 (M-014 紧跟 M-011；已验证按此顺序逐条 apply 到 `server-base-v1` 后与镜像完全一致)，**M-011 与 M-014 必须同一批**，否则编译失败。
+
+| 顺序 | 记录 | 类型 | 方式 | apply 后的事项 |
+|---|---|---|---|---|
+| 1 | M-001 Unity 替身补全 | 替身与工程 | 直接 apply | 无 (`Tests/` 不在 `Assets/` 下) |
+| 2 | M-002 KiHan.Logic.csproj | 替身与工程 | 直接 apply | 无 (根目录工程 Unity 不导入) |
+| 3 | M-003 注册表注入 + DevRoster | 数据 | 直接 apply | 无 |
+| 4 | M-004 BattleStateHash | 逻辑 (行为不变) | apply 后需 Unity 处理 | 生成 `BattleStateHash.cs.meta` |
+| 5 | M-005 抽出 BattleSession | 逻辑 (行为不变) | apply 后需 Unity 处理 | 生成 `BattleSession.cs.meta`；xLua 重新 Generate Code；Unity 验证训练场、换人 / 换秘卷重开、人机 3v3 换人、联机结算上报；apply 前后用同一黄金回放复核逐帧哈希 |
+| 6 | M-006 Protobuf 工具 | 协议 | 直接 apply | 无 (格式错误的包现在抛 `InvalidDataException`，原来静默解析出错误值) |
+| 7 | M-007 共享战斗协议 `Battle/` | 协议 | apply 后需 Unity 处理 | 生成 `Battle` 目录与新文件的 .meta |
+| 8 | M-008 大厅消息双向编解码 + `game_udp_addr` | 协议 | 直接 apply | 建议 xLua 重新 Generate Code (`MatchGameNtf` 新字段，Lua 暂不读取) |
+| 9 | M-009 逻辑数据包导出 + 加载器 | 数据 | apply 后需 Unity 处理 | 生成 .meta；执行 `KiHan/服务器/导出逻辑数据包` 自检 0 问题；构建 AB 后 `LogicDataHash.txt` 与导出的 data_hash 一致；**把 `logic_data.json` 交给服务端** |
+| 10 | M-010 回放格式 + 离线重放 | 工具 | 直接 apply | 生成 `BattleReplay.cs.meta` |
+| 11 | M-011 Unity 战斗网络切到 kcp2k + 不可靠帧协议 | 客户端网络 | apply 后需 Unity 处理 (与 M-014 同批) | 生成 .meta；确认 `3rd/kcp2k` 参与编译；xLua 重新 Generate Code；Unity 验证联机全流程 (进房 → 选人 → 2011 → 2003 → 对局 → 结算，HUD 显示双方延迟)、-3005 提示、断网 10s 提示断开；评估移动端切后台超过 10s 被判掉线的处理 |
+| 12 | M-014 GatewayManager 去掉 `INetworkChannel` | 客户端网络 | 与 M-011 同批 apply | xLua 重新 Generate Code |
+| 13 | M-012 Unity 录制对局回放 | 工具 | apply 后需 Unity 处理 | 生成 .meta；`Replays/` 加入客户端 `.gitignore`；打开 `recordReplay` 打一局人机 3v3，**把 `.khrp` 与同时导出的 `logic_data.json` 交给服务端** (验收 1 黄金对拍) |
+| 14 | M-013 协议文档 | 协议 | 直接 apply | 无 |
+
+客户端侧还需告知服务端：线上客户端包对应的 tag (服务器配置 `LiveClientTag`；与镜像 vendor tag 不同时服务器只记录不同步、不覆盖客户端结果)。
+
+服务端对客户端的约束 (不在镜像中，供 UI 参考)：昵称 1~16 个字符 (超出返回 -2000)；账号名 1~32 个字符 (字母、数字、`_` `-` `.`)。
