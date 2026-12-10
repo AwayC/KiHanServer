@@ -62,7 +62,7 @@ item4() {
   wait $a; local rc=$?
   local t1; t1=$(date +%s.%N)
   tail -2 "$OUT/04_survivor.txt"
-  log_since "$s0" | grep -E "kcp2k 超时|对局中掉线|结算: reason" | cut -c1-220 | tee "$OUT/04_server.txt"
+  log_since "$s0" | grep -E "kcp2k 超时|对局中掉线|结算: reason" | tee "$OUT/04_server.txt"
   local dt; dt=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.1f", b - a }')
   echo "存活方从 kill 到退出 ${dt}s"
   if [[ $rc -eq 0 ]] && grep -q "reason 1" "$OUT/04_survivor.txt" && grep -q "大厅已结算" "$OUT/04_survivor.txt"; then
@@ -79,7 +79,7 @@ item5() {
   local rc=$?
   tail -2 "$OUT/05_tamper.txt"
   local room; room=$(room_of "$OUT/05_tamper.txt")
-  log_since "$s0" | grep -E "房间 $room .*(\[Desync\]|\[ResultMismatch\]|上报 2006|结算:)|\[(Desync|ResultMismatch)\] 房间 $room " | cut -c1-260 | tee "$OUT/05_server.txt"
+  log_since "$s0" | grep -E "房间 $room .*(\[Desync\]|\[ResultMismatch\]|上报 2006|结算:)|\[(Desync|ResultMismatch)\] 房间 $room " | tee "$OUT/05_server.txt"
   if [[ $rc -eq 0 ]] && grep -q "\[Desync\]" "$OUT/05_server.txt" && grep -q "\[ResultMismatch\]" "$OUT/05_server.txt" && grep -q "来源 server" "$OUT/05_server.txt"; then
     pass 5 "(房间 $room 结果不变，不同步已记录)"
   else
@@ -91,8 +91,8 @@ item6() {
   echo "== 验收 6：版本 / 数据包不一致的客户端进房"
   "$HC" $NET --fake-data-hash deadbeefdeadbeef > "$OUT/06_data_hash.txt" 2>&1; local rc1=$?
   "$HC" $NET --fake-version 999 > "$OUT/06_version.txt" 2>&1; local rc2=$?
-  grep -E "^\[OK\]|^\[FAIL\]" "$OUT/06_data_hash.txt" "$OUT/06_version.txt" | cut -c1-200
-  local n; n=$(cat "$OUT/06_data_hash.txt" "$OUT/06_version.txt" | grep -c "进房 -3005 (符合预期，已被断开)")
+  grep -E "^\[OK\]|^\[FAIL\]" "$OUT/06_data_hash.txt" "$OUT/06_version.txt"
+  local n; n=$(cat "$OUT/06_data_hash.txt" "$OUT/06_version.txt" | grep -o "进房 -3005 (符合预期，已被断开)" | wc -l)
   [[ $rc1 -eq 0 && $rc2 -eq 0 && $n -eq 4 ]] && pass 6 "(4 个客户端均收到 -3005 并被断开)" || fail 6 "(exit $rc1/$rc2，符合预期 $n/4)"
 }
 
@@ -107,12 +107,12 @@ item7() {
   tail -1 "$OUT/07_rooms100.txt"
   # 本轮各房间的服务器回放 (大厅结算日志的 replay 字段)，复制到单独目录后逐个单房间重放
   rm -rf "$OUT/07_server_replays" && mkdir -p "$OUT/07_server_replays"
-  tail -n +"$(( r0 + 1 ))" data/game_results.jsonl | jq -r '.replay // empty' | while read -r f; do cp "$f" "$OUT/07_server_replays/"; done
+  tail -n +"$(( r0 + 1 ))" data/game_results.jsonl | jq -r 'select(.started and (.replay // "") != "") | .replay' | while read -r f; do cp "$f" "$OUT/07_server_replays/"; done
   local nrep; nrep=$(ls "$OUT/07_server_replays" | wc -l)
   "$HC" --verify-replay "$OUT/07_server_replays" > "$OUT/07_verify_server_replays.txt" 2>&1
   local rc2=$?
   tail -1 "$OUT/07_verify_server_replays.txt"
-  log_since "$s0" | grep "\[stats\]" | grep -E "对局中 [1-9]" | tail -1 | cut -c1-220
+  log_since "$s0" | grep "\[stats\]" | grep -E "对局中 [1-9]" | tail -1
   "$SERVER" bench --rooms 100 --games 16 --StatsLogIntervalSec 0 2>&1 | grep -E "\[bench\]|BENCH" | tee "$OUT/07_bench.txt" | tail -1
   local rc3=${PIPESTATUS[0]}
   if [[ $rc -eq 0 && $rc2 -eq 0 && $rc3 -eq 0 && $nrep -eq 100 ]]; then
