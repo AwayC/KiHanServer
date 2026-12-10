@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 服务端纯逻辑部件的单元测试 (无第三方测试框架，与 ClientMirror/Tests/LogicTests 风格一致：失败项计数，退出码非零) -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../ClientMirror/KiHan.Logic.csproj" />
+    <Compile Include="../../Naruto.Server/Battle/FrameComposer.cs" Link="Server/FrameComposer.cs" />
+  </ItemGroup>
+</Project>

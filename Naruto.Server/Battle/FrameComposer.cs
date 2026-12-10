@@ -57,7 +57,7 @@ public sealed class FrameComposer
     /// <summary>是否已达到整场帧上限</summary>
     public bool ReachedLimit => Confirmed >= MaxFrames;
 
-    /// <summary>在线状态 (只有在线玩家参与「到齐」判定)</summary>
+    /// <summary>在线状态 (只有在线玩家参与「到齐」判定；构造时全部在线)</summary>
     public bool[] Online { get; }
 
     // ---- 统计 ----
@@ -101,6 +101,7 @@ public sealed class FrameComposer
         _frameBuffer = new byte[playerCount * 2];
 
         Online = new bool[playerCount];
+        for (int p = 0; p < playerCount; p++) Online[p] = true;
         Fills = new int[playerCount];
         LateInputs = new int[playerCount];
         DuplicateInputs = new int[playerCount];
