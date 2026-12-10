@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    无头客户端：在服务器本机模拟真实玩家走完整联机流程 (HTTP 登录 → WS 网关 → 大厅匹配 → kcp2k 战斗 → 结算)，
+    帧同步节奏与逻辑与 Unity 客户端同一份代码 (ClientMirror/KiHan.Logic.csproj：LockstepClient / LockstepCore / BattleSession)。
+    不引用 Unity 程序集、表现层、UI、Lua。DevRoster (代码构造的开发角色) 只用于 export-dev-pack 生成开发数据包
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <RootNamespace>KiHan.HeadlessClient</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ClientMirror/KiHan.Logic.csproj" />
+    <Compile Include="../ClientMirror/Tests/LogicTests/Shared/DevRoster.cs" Link="Shared/DevRoster.cs" />
+  </ItemGroup>
+</Project>

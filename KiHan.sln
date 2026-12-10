@@ -1,0 +1,34 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Naruto.Server", "Naruto.Server\Naruto.Server.csproj", "{752C0C6B-BBE8-4F31-AEBC-B90A027AAC42}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "KiHan.HeadlessClient", "KiHan.HeadlessClient\KiHan.HeadlessClient.csproj", "{F85FA3D0-1050-4BC6-816C-F9C3A5BA67D5}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "KiHan.Logic", "ClientMirror\KiHan.Logic.csproj", "{2356DF26-628C-4E55-9718-3AA913E39707}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{752C0C6B-BBE8-4F31-AEBC-B90A027AAC42}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{752C0C6B-BBE8-4F31-AEBC-B90A027AAC42}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{752C0C6B-BBE8-4F31-AEBC-B90A027AAC42}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{752C0C6B-BBE8-4F31-AEBC-B90A027AAC42}.Release|Any CPU.Build.0 = Release|Any CPU
+		{F85FA3D0-1050-4BC6-816C-F9C3A5BA67D5}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{F85FA3D0-1050-4BC6-816C-F9C3A5BA67D5}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{F85FA3D0-1050-4BC6-816C-F9C3A5BA67D5}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{F85FA3D0-1050-4BC6-816C-F9C3A5BA67D5}.Release|Any CPU.Build.0 = Release|Any CPU
+		{2356DF26-628C-4E55-9718-3AA913E39707}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{2356DF26-628C-4E55-9718-3AA913E39707}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{2356DF26-628C-4E55-9718-3AA913E39707}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{2356DF26-628C-4E55-9718-3AA913E39707}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal
