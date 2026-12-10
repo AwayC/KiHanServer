@@ -160,6 +160,6 @@ public sealed class HttpApi
     private static Task WriteAsync(HttpContext ctx, object value)
     {
         ctx.Response.ContentType = "application/json; charset=utf-8";
-        return ctx.Response.WriteAsync(JsonSerializer.Serialize(value));
+        return ctx.Response.WriteAsync(JsonSerializer.Serialize(value, JsonText.Compact));
     }
 }

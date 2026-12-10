@@ -73,7 +73,7 @@ public sealed class AccountStore : IDisposable
     private readonly Timer _flushTimer;
     private bool _dirty;
 
-    private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions { WriteIndented = true };
+    private static readonly JsonSerializerOptions JsonOptions = JsonText.Indented;
 
     public int Count { get { lock (_lock) return _model.Accounts.Count; } }
 
@@ -213,7 +213,7 @@ public sealed class AccountStore : IDisposable
             data["last_room"] = roomId;
             data["last_result"] = outcome;
             data["last_reason"] = reason;
-            a.DataJson = data.ToJsonString();
+            a.DataJson = data.ToJsonString(JsonText.Compact);
             _dirty = true;
         }
     }

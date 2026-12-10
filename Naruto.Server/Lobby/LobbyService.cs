@@ -184,7 +184,7 @@ public sealed class LobbyService
         {
             room_id = roomId,
             players = players.Select((p, i) => new { game_id = i + 1, uid = p.Uid, nickname = p.Nickname }),
-        });
+        }, JsonText.Compact);
         QueueEntry[] entries = { a, b };
         for (int i = 0; i < 2; i++)
         {
@@ -232,7 +232,7 @@ public sealed class LobbyService
             source = r.Source,
             desync_uids = r.DesyncUids,
             replay = r.ReplayPath,
-        });
+        }, JsonText.Compact);
         lock (_resultLogLock)
         {
             try { File.AppendAllText(_resultLog, line + "\n", new UTF8Encoding(false)); }
