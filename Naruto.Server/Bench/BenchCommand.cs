@@ -193,12 +193,18 @@ public static class BenchCommand
     /// <summary>本地生成一局：双方各由一个 MeleeBotBrain 控制 (与 Unity 人机相同)，直到对局结束或帧上限</summary>
     public static BattleReplay Generate(LogicDataSet data, int index, int maxFrames)
     {
+        // 阵容：角色排列 (允许重复) 与人数 (3 / 2 / 1) 随局号变化，让各局的对局过程不同
         List<int> ids = data.CharacterIds;
-        PlayerLoadout[] Lineup(int offset)
+        int size = Math.Min(ids.Count, 3) - (index / 7) % Math.Min(ids.Count, 3);
+        PlayerLoadout[] Lineup(int salt)
         {
-            int n = Math.Min(3, ids.Count);
-            var l = new PlayerLoadout[n];
-            for (int k = 0; k < n; k++) l[k] = new PlayerLoadout { characterId = ids[(index + offset + k) % ids.Count], secret = "" };
+            var l = new PlayerLoadout[Math.Max(1, size)];
+            ulong h = (ulong)(index * 2654435761L + salt * 40503L + 12345);
+            for (int k = 0; k < l.Length; k++)
+            {
+                h = h * 6364136223846793005UL + 1442695040888963407UL;
+                l[k] = new PlayerLoadout { characterId = ids[(int)((h >> 33) % (ulong)ids.Count)], secret = "" };
+            }
             return l;
         }
         var replay = new BattleReplay
