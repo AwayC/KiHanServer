@@ -32,7 +32,7 @@ public sealed class BattleServer : IDisposable
     private readonly byte[] _sendBuffer = new byte[64 * 1024];
     private Thread _thread;
     private volatile bool _running;
-    private int _nextRoomId;
+    private readonly RoomIdAllocator _roomIds;
 
     // ---- 统计 (网络线程写，其他线程读) ----
     private int _roomCount;
@@ -43,7 +43,7 @@ public sealed class BattleServer : IDisposable
     public int ConnCount => Volatile.Read(ref _connCount);
     public long FramesConfirmed => Interlocked.Read(ref _framesConfirmed);
     public long IllegalPackets => Interlocked.Read(ref _illegalPackets);
-    public long RoomsCreated => Volatile.Read(ref _nextRoomId);
+    public long RoomsCreated => _roomIds.Allocated;
 
     internal long NowMs => _clock.ElapsedMilliseconds;
 
@@ -57,6 +57,7 @@ public sealed class BattleServer : IDisposable
         Config = config;
         DataHash = dataHash;
         _reportResult = reportResult;
+        _roomIds = new RoomIdAllocator(config.DataDir);
         Validator = new ValidationPool(config.EffectiveValidatorThreads, e => _inbox.Enqueue(e));
         _kcp = new KcpServer(OnConnected, OnData, OnDisconnected, OnError, config.Kcp.ToKcpConfig());
         Port = (ushort)config.BattlePort;
@@ -84,7 +85,7 @@ public sealed class BattleServer : IDisposable
     /// </summary>
     public int CreateRoom(RoomPlayerInfo[] players)
     {
-        int id = Interlocked.Increment(ref _nextRoomId);
+        int id = _roomIds.Next();
         _inbox.Enqueue(new CreateRoomCmd { RoomId = id, Players = players });
         return id;
     }

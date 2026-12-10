@@ -106,7 +106,7 @@ public sealed class BattleRoom
         _players = new Player[players.Length];
         for (int i = 0; i < players.Length; i++) _players[i] = new Player { Index = i, Info = players[i] };
         _onFrame = OnFrameConfirmed;
-        _playerListJson = JsonSerializer.Serialize(players.Select((p, i) => new { game_id = i + 1, uid = p.Uid, nickname = p.Nickname }));
+        _playerListJson = JsonSerializer.Serialize(players.Select((p, i) => new { game_id = i + 1, uid = p.Uid, nickname = p.Nickname }), JsonText.Compact);
     }
 
     // ======================= 进房 / 断开 =======================
@@ -739,6 +739,11 @@ public sealed class BattleRoom
             if (h.Key <= replay.FrameCount) replay.Hashes.Add(new ReplayHash(h.Key, h.Value));
         }
         string path = Path.GetFullPath(Path.Combine(_server.Config.ReplayDir, DateTime.Now.ToString("yyyyMMdd"), relativePath));
+        if (File.Exists(path))
+        {
+            // 不覆盖已有回放 (房间号由 RoomIdAllocator 保证不重复，这里只是兜底)
+            path = Path.ChangeExtension(path, null) + $"-{DateTime.Now:HHmmssfff}.khrp";
+        }
         Task.Run(() =>
         {
             try
