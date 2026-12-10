@@ -1,0 +1,33 @@
+From d8e71b77efeff88eb963de3290d72b299859ba4d Mon Sep 17 00:00:00 2001
+From: Jwz-git <2653667536@qq.com>
+Date: Wed, 9 Dec 2026 14:13:34 +0000
+Subject: [PATCH] =?UTF-8?q?mirror:=20M-014=20=E4=BF=AE=E5=A4=8D=20M-011=20?=
+ =?UTF-8?q?=E7=BC=96=E8=AF=91=E9=94=99=E8=AF=AF=EF=BC=9AGatewayManager=20?=
+ =?UTF-8?q?=E4=B8=8D=E5=86=8D=E5=AE=9E=E7=8E=B0=20INetworkChannel?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ Assets/Scripts/Managers/Network/GatewayManager.cs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/Assets/Scripts/Managers/Network/GatewayManager.cs b/Assets/Scripts/Managers/Network/GatewayManager.cs
+index 2c6f67a..fdcc2f8 100644
+--- a/Assets/Scripts/Managers/Network/GatewayManager.cs
++++ b/Assets/Scripts/Managers/Network/GatewayManager.cs
+@@ -24,8 +24,10 @@ public class AuthResponse
+ 
+     /// <summary>
+     /// 统一网关：Lobby(< 2000) 走 WebSocket，Game(>= 2000) 走 KCP/UDP。
++    /// 战斗已改为直连战斗服的 kcp2k 通道 (KcpNetworkManager)，网关不再作为战斗通道 (不实现 INetworkChannel)；
++    /// 这里保留的 KCP/UDP 代码不再被使用
+     /// </summary>
+-    public class GatewayManager : UnitySingleton<GatewayManager>, INetworkChannel, IKcpCallback
++    public class GatewayManager : UnitySingleton<GatewayManager>, IKcpCallback
+     {
+         // --- WebSocket ---
+         private ClientWebSocket _ws;
+-- 
+2.43.0
+

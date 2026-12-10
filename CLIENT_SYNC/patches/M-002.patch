@@ -1,0 +1,125 @@
+From c6d58d2de8929a72252fcf647159afbfda9049e2 Mon Sep 17 00:00:00 2001
+From: Jwz-git <2653667536@qq.com>
+Date: Wed, 9 Dec 2026 13:06:26 +0000
+Subject: [PATCH] =?UTF-8?q?mirror:=20M-002=20=E9=80=BB=E8=BE=91=E5=B1=82?=
+ =?UTF-8?q?=E7=B1=BB=E5=BA=93=E5=B7=A5=E7=A8=8B=20KiHan.Logic.csproj?=
+ =?UTF-8?q?=EF=BC=8CCharacterFactory=20=E7=BA=B3=E5=85=A5=E6=97=A0?=
+ =?UTF-8?q?=E5=A4=B4=E7=BC=96=E8=AF=91?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .agents/testing.md                        |  2 +-
+ .gitignore                                |  2 ++
+ KiHan.Logic.csproj                        | 17 ++++++++++++++
+ Tests/LogicTests/Headless/HeadlessTest.cs | 28 +++++++++++++++++++++++
+ Tests/LogicTests/LogicSources.props       |  3 ++-
+ 5 files changed, 50 insertions(+), 2 deletions(-)
+ create mode 100644 ClientMirror/KiHan.Logic.csproj
+
+diff --git a/.agents/testing.md b/.agents/testing.md
+index 3a1ec82..f52372c 100644
+--- a/.agents/testing.md
++++ b/.agents/testing.md
+@@ -90,7 +90,7 @@ Tests/LogicTests/
+ ### 6. 扩展
+ 
+ - 新增测试工程：`Tests/LogicTests/<Name>/<Name>.csproj` 导入 `../LogicSources.props`，并把 `<Name>` 加入 `run_all.sh` 的列表。
+-- 逻辑层新增源码目录：同步更新 `LogicSources.props` 的 `Compile Include`。逻辑层不得引用表现层 / Managers 代码，否则无法在 L1 编译 (这也是第五节建 asmdef 的前提)。
++- 逻辑层新增源码目录：同步更新 `LogicSources.props` 的 `Compile Include`。仓库根的 `KiHan.Logic.csproj` (netstandard2.1 类库，供服务端无头客户端与校验器引用) 导入同一份 `LogicSources.props`，不需要另外维护。逻辑层不得引用表现层 / Managers 代码，否则无法在 L1 编译 (这也是第五节建 asmdef 的前提)。
+ 
+ ---
+ 
+diff --git a/.gitignore b/.gitignore
+index 1c93891..e3cb9ce 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -108,6 +108,8 @@ Assets/temp/
+ Assets/temp.meta
+ # 逻辑层命令行测试 (Tests/LogicTests)：保留测试工程文件，忽略编译产物
+ !Tests/LogicTests/**/*.csproj
++# 逻辑层类库工程 (服务端无头客户端 / 校验器引用，Unity 不编译)
++!/KiHan.Logic.csproj
+ Tests/LogicTests/**/bin/
+ Tests/LogicTests/**/obj/
+ # 原版逆向资料 (映射表、密钥、解包/解密产物)：仅本地使用，禁止提交
+diff --git a/KiHan.Logic.csproj b/KiHan.Logic.csproj
+new file mode 100644
+index 0000000..a3dadf1
+--- /dev/null
++++ b/KiHan.Logic.csproj
+@@ -0,0 +1,17 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <!--
++    逻辑层类库 KiHan.Logic：Tests/LogicTests/LogicSources.props 中的逻辑源码 + Unity 替身 (Tests/LogicTests/Stubs)，
++    netstandard2.1 / C# 9，与 Unity 2022.3 的 API 级别一致。不参与 Unity 编译 (Unity 只编译 Assets/ 下的脚本)。
++    用途：服务端的无头客户端与服务器校验器通过 ProjectReference 引用，与客户端运行同一份逻辑代码；
++    逻辑源码目录增减时只改 LogicSources.props。
++  -->
++  <Import Project="Tests/LogicTests/LogicSources.props" />
++  <PropertyGroup>
++    <TargetFramework>netstandard2.1</TargetFramework>
++    <AssemblyName>KiHan.Logic</AssemblyName>
++    <RootNamespace>KiHan.Logic</RootNamespace>
++    <EnableDefaultItems>false</EnableDefaultItems>
++    <Deterministic>true</Deterministic>
++    <GenerateDocumentationFile>false</GenerateDocumentationFile>
++  </PropertyGroup>
++</Project>
+diff --git a/Tests/LogicTests/Headless/HeadlessTest.cs b/Tests/LogicTests/Headless/HeadlessTest.cs
+index 4829da3..65dc6dc 100644
+--- a/Tests/LogicTests/Headless/HeadlessTest.cs
++++ b/Tests/LogicTests/Headless/HeadlessTest.cs
+@@ -161,6 +161,34 @@ bool threw(string text)
+             Check(Debug.ErrorCount == errors, $"SetAllActions 无报错 ({Debug.LastError})");
+         }
+ 
++        Console.WriteLine("== 5. CharacterFactory：角色包清单 (代码构造) → BuildTemplate → 装配实例，Awake 后组件引用完整 ==");
++        {
++            string text = System.IO.File.ReadAllText(System.IO.Path.Combine(RepoRoot(), "action_template.json"));
++            var manifest = ScriptableObject.CreateInstance<KiHan.Config.CharacterManifest>();
++            manifest.id = 99901;
++            manifest.actions = new TextAsset(text);
++            var keys = new HashSet<string>();
++            foreach (ActionData d in JsonUtility.FromJson<ActionDataContainer>(text).data) keys.Add(d.animKey);
++            foreach (string key in keys)
++            {
++                AnimationFrameData clip = Anim(6);
++                clip.name = key;
++                manifest.animations.Add(clip);
++            }
++            manifest.animations.Add(null); // 清单中的空引用被忽略 (FindAll(clip != null))
++            CharacterTemplate template = CharacterFactory.BuildTemplate(manifest);
++            Check(template.Actions.Count == 8 && template.Anims.Length == keys.Count && template.Skills.Length == 0,
++                $"模板: 动作 {template.Actions.Count} (预期 8)，动画 {template.Anims.Length} (预期 {keys.Count})，技能 {template.Skills.Length}");
++            Check(template.CritRate == FP.Parse("0.15") && template.CritMultiplier == FP.Parse("1.5"),
++                $"暴击参数取清单字段初始值 (rate={template.CritRate.AsFloat()} mult={template.CritMultiplier.AsFloat()})");
++            var info = new SpawnInfo { id = "clone", type = SpawnType.Actor, initialActionId = "idle" };
++            CharacterObj entity = CharacterFactory.CreateSpawn(template, info);
++            Check(entity.input != null && entity.action.command == entity.input && entity.action.Owner == entity && entity.Brain != null,
++                "Actor 生成物带输入组件与大脑，动作控制器拿到输入组件与主人");
++            Check(entity.action.CurrentAction.id == "idle" && entity.CharacterId == 99901 && entity.gameObject.activeSelf,
++                $"装配后处于默认动作 {entity.action.CurrentAction.id}，CharacterId={entity.CharacterId}");
++        }
++
+         Console.WriteLine(_fail == 0 ? "全部通过" : $"失败 {_fail} 项");
+         return _fail == 0 ? 0 : 1;
+     }
+diff --git a/Tests/LogicTests/LogicSources.props b/Tests/LogicTests/LogicSources.props
+index 04a505c..a8621a0 100644
+--- a/Tests/LogicTests/LogicSources.props
++++ b/Tests/LogicTests/LogicSources.props
+@@ -12,7 +12,8 @@
+     <Compile Include="$(Scripts)3rd/FixedMath/*.cs" />
+     <Compile Include="$(Scripts)Game/Math/FPMathFacade.cs" />
+     <Compile Include="$(Scripts)Game/Character/**/*.cs" />
+-    <Compile Include="$(Scripts)Game/Core/BattleWorld.cs;$(Scripts)Game/Core/BattleMatch.cs" />
++    <Compile Include="$(Scripts)Game/Core/BattleWorld.cs;$(Scripts)Game/Core/BattleMatch.cs;$(Scripts)Game/Core/CharacterFactory.cs" />
++    <Compile Include="$(Scripts)Config/CharacterManifest.cs;$(Scripts)Config/CharacterRegistry.cs;$(Scripts)Config/SecretScrollRegistry.cs;$(Scripts)Config/PlayerLoadout.cs" />
+     <Compile Include="$(Scripts)Game/Physics/*.cs;$(Scripts)Game/Method/*.cs" />
+     <Compile Include="$(Scripts)Game/LogicCommon.cs;$(Scripts)Game/GameConfig.cs;$(Scripts)Game/MapLogic.cs" />
+     <Compile Include="$(Scripts)Anim/*.cs;$(Scripts)Managers/Network/Protocol.cs" />
+-- 
+2.43.0
+

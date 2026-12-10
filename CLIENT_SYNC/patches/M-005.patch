@@ -1,0 +1,1017 @@
+From c840826db64c9dea63245ee862a3791a5d331234 Mon Sep 17 00:00:00 2001
+From: Jwz-git <2653667536@qq.com>
+Date: Wed, 9 Dec 2026 13:20:57 +0000
+Subject: [PATCH] =?UTF-8?q?mirror:=20M-005=20=E6=8A=BD=E5=87=BA=E5=AF=B9?=
+ =?UTF-8?q?=E5=B1=80=E4=BC=9A=E8=AF=9D=20BattleSession=EF=BC=8CBattleManag?=
+ =?UTF-8?q?er=20=E5=8F=AA=E4=BF=9D=E7=95=99=E8=A1=A8=E7=8E=B0=20(P1)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ Assets/Scripts/Game/Core/BattleManager.cs   | 209 +++++----------
+ Assets/Scripts/Game/Core/BattleSession.cs   | 277 ++++++++++++++++++++
+ Tests/LogicTests/LogicSources.props         |   2 +-
+ Tests/LogicTests/Session/ReferenceBattle.cs | 166 ++++++++++++
+ Tests/LogicTests/Session/Session.csproj     |   2 +-
+ Tests/LogicTests/Session/SessionTest.cs     | 160 +++++++++++
+ 6 files changed, 673 insertions(+), 143 deletions(-)
+ create mode 100644 ClientMirror/Assets/Scripts/Game/Core/BattleSession.cs
+ create mode 100644 ClientMirror/Tests/LogicTests/Session/ReferenceBattle.cs
+
+diff --git a/Assets/Scripts/Game/Core/BattleManager.cs b/Assets/Scripts/Game/Core/BattleManager.cs
+index 84d5d39..b8de6a8 100644
+--- a/Assets/Scripts/Game/Core/BattleManager.cs
++++ b/Assets/Scripts/Game/Core/BattleManager.cs
+@@ -63,20 +63,18 @@ public enum BattleMode
+ }
+ 
+ /// <summary>
+-/// 战斗生命周期与网络帧驱动中心：
+-/// 开局 (GameStartNtf) 同步构建地图、逻辑世界、角色与视图，保证第一个逻辑帧到达前世界已就绪；
+-/// 每个逻辑帧驱动 BattleWorld 与对局 (BattleMatch)，随后由 SceneManager 推进表现层。
+-/// 3v3 (人机 / 联机)：加载时预建双方阵容全部角色的模板与特效；对局在换人帧给出换人请求，由这里替换出战角色 (Tick 之后执行，双端一致)
++/// 战斗生命周期与网络帧驱动中心 (表现层)：
++/// 开局 (GameStartNtf) 同步加载地图、构建对局会话 (BattleSession，全部逻辑) 与视图，保证第一个逻辑帧到达前世界已就绪；
++/// 每个逻辑帧交给 BattleSession.Tick，再按其给出的事件处理表现 (换人后视图对齐、训练场瞬移、联机上报结果)，随后由 SceneManager 推进表现层。
++/// 3v3 (人机 / 联机)：会话在加载时预建双方阵容全部角色，换人由会话在 Tick 之后执行 (双端一致)；这里通过 IBattleSessionView 预载特效、创建 / 销毁视图
+ /// </summary>
+-public class BattleManager : UnitySingleton<BattleManager>
++public class BattleManager : UnitySingleton<BattleManager>, IBattleSessionView
+ {
+-    private const int DefaultCharacterId = 90001; // 鸣人
++    private const int DefaultCharacterId = BattleSession.DefaultCharacterId; // 鸣人
+ 
+-    // 双方出生点与槽位 (槽位即 RoomFrame.InputFrames 的 gameId)
+-    private const int P1Slot = 1;
+-    private const int P2Slot = 2;
+-    private static readonly FPVector3 P1Spawn = new FPVector3(FP.Parse("-2"), FP.Zero, FP.Zero);
+-    private static readonly FPVector3 P2Spawn = new FPVector3(FP.Parse("2"), FP.Zero, FP.Zero);
++    // 槽位 (即 RoomFrame.InputFrames 的 gameId)；出生点见 BattleSession
++    private const int P1Slot = BattleSession.P1Slot;
++    private const int P2Slot = BattleSession.P2Slot;
+ 
+     public uint roomId = 1;
+ 
+@@ -84,12 +82,17 @@ public class BattleManager : UnitySingleton<BattleManager>
+ 
+     public bool IsOnline => Mode == BattleMode.Online;
+ 
+-    public BattleWorld World { get; private set; }
++    /// <summary>
++    /// 当前对局会话 (全部战斗逻辑；未开局 / 已退出为 null)
++    /// </summary>
++    public BattleSession Session { get; private set; }
++
++    public BattleWorld World => Session?.World;
+ 
+     /// <summary>
+     /// 3v3 对局 (训练场为 null)
+     /// </summary>
+-    public BattleMatch Match { get; private set; }
++    public BattleMatch Match => Session?.Match;
+ 
+     /// <summary>
+     /// 双方阵容 (按出战顺序；训练场各一个)
+@@ -100,8 +103,8 @@ public class BattleManager : UnitySingleton<BattleManager>
+     /// <summary>
+     /// 双方当前出战角色
+     /// </summary>
+-    public CharacterObj P1 => _p1;
+-    public CharacterObj P2 => _p2;
++    public CharacterObj P1 => Session?.P1;
++    public CharacterObj P2 => Session?.P2;
+ 
+     /// <summary>
+     /// 出战角色变化次数 (换人后加 1；界面据此重新绑定角色状态与按键)
+@@ -121,17 +124,12 @@ public class BattleManager : UnitySingleton<BattleManager>
+     /// <summary>
+     /// 单机训练场 (其他模式为 null)：训练面板的开关与对敌人 (P2) 的操控
+     /// </summary>
+-    public TrainingSession Training { get; private set; }
++    public TrainingSession Training => Session?.Training;
+ 
+-    private readonly List<CharacterObj> _characters = new List<CharacterObj>();
+-    private SpawnPool _spawnPool;
+     private PlayerLoadout _p1Loadout = new PlayerLoadout { characterId = DefaultCharacterId };
+     private PlayerLoadout _p2Loadout = new PlayerLoadout { characterId = DefaultCharacterId };
+-    private CharacterObj _p1;
+-    private CharacterObj _p2;
+     private HpMode _hpMode;
+     private IBotBrain _bot;
+-    private bool _finishReported;
+ 
+     /// <summary>
+     /// 开局地图 (训练场换人重开时沿用当前地图)；为 null 时用地图注册表的默认地图
+@@ -274,47 +272,33 @@ private void LoadBattle()
+         if (IsOnline) ApplyOnlineLineups();
+ 
+         MapManager.Instance.LoadMap(_startMap != null ? _startMap : MapRegistry.Default);
+-        World = new BattleWorld(MapManager.Instance.CurrentMapLogic);
+-        _spawnPool = new SpawnPool();
+-        World.Spawner = _spawnPool;
+-        // 秘卷的 Buff 与角色无关，开局全部登记 (角色的 Buff 在生成角色时登记)
+-        var scrollBuffs = new List<BuffInfo>();
+-        SecretScrollRegistry.CollectBuffs(scrollBuffs);
+-        foreach (BuffInfo buff in scrollBuffs) World.BuffTable[buff.id] = buff;
+-
+         LocalSlot = IsOnline ? LockstepManager.Instance.MyGameId : P1Slot;
+         SceneManager.Instance.InitWorld(LocalSlot);
+ 
+-        Match = null;
+-        Training = null;
+         _bot = null;
+-        _finishReported = false;
++        // 构建会话时同步回调 IBattleSessionView：预载特效、创建出战角色视图
+         if (Mode != BattleMode.Training)
+         {
+-            // 3v3：双方阵容全部角色的模板、生成物与特效在加载阶段预建 (换人时不再加载资源)
+-            foreach (PlayerLoadout loadout in P1Lineup) Prewarm(loadout.characterId);
+-            foreach (PlayerLoadout loadout in P2Lineup) Prewarm(loadout.characterId);
+-            Match = new BattleMatch(Mathf.Min(P1Lineup.Length, P2Lineup.Length));
+-            _p1Loadout = P1Lineup[0];
+-            _p2Loadout = P2Lineup[0];
++            Session = BattleSession.CreateMatch(MapManager.Instance.CurrentMapLogic, P1Lineup, P2Lineup, _hpMode, this);
+             if (Mode == BattleMode.VsAI) _bot = MeleeBotBrain.Create();
+         }
++        else
++        {
++            Session = BattleSession.CreateTraining(MapManager.Instance.CurrentMapLogic, _p1Loadout, _p2Loadout, _hpMode, this);
++        }
++        _p1Loadout = Session.P1Loadout;
++        _p2Loadout = Session.P2Loadout;
+ 
+-        ActorView p1 = SpawnPlayer(_p1Loadout, P1Slot, P1Spawn, facingLeft: false);
+-        ActorView p2 = SpawnPlayer(_p2Loadout, P2Slot, P2Spawn, facingLeft: true);
+-        _p1 = p1 != null ? p1.Character : null;
+-        _p2 = p2 != null ? p2.Character : null;
+-        ActorView local = LocalSlot == P2Slot ? p2 : p1;
+-        LocalCharacter = local != null ? local.Character : null;
++        LocalCharacter = Session.FighterOf(LocalSlot);
++        ActorView local = LocalCharacter != null ? ViewManager.Instance.GetView(LocalCharacter.EntityId) : null;
+         if (local != null) CameraControllor.Instance.SetTarget(local, true);
+-        if (Mode == BattleMode.Training && _p1 != null && _p2 != null) Training = new TrainingSession(_p1, _p2, _hpMode, MeleeBotBrain.Create());
+         RosterVersion++;
+ 
+         // 生成物实例与视图、动作事件特效全部在加载阶段预建 (局内不再 Load / 新建实例)
+-        SceneManager.Instance.PrewarmSpawnViews(_spawnPool.Instances);
++        SceneManager.Instance.PrewarmSpawnViews(Session.SpawnPool.Instances);
+ 
+         PlayerLoadout localLoadout = LocalSlot == P2Slot ? _p2Loadout : _p1Loadout;
+-        GameFlow.Instance.OnBattleLoaded(new KiHan.UI.BattleHudArgs { Mode = Mode, P1 = _p1, P2 = _p2, Local = LocalCharacter, LocalLoadout = localLoadout, Training = Training });
++        GameFlow.Instance.OnBattleLoaded(new KiHan.UI.BattleHudArgs { Mode = Mode, P1 = P1, P2 = P2, Local = LocalCharacter, LocalLoadout = localLoadout, Training = Training });
+     }
+ 
+     /// <summary>
+@@ -338,38 +322,25 @@ private static PlayerLoadout[] ToLoadouts(int gameId)
+         return result;
+     }
+ 
+-    /// <summary>
+-    /// 同一角色的生成物实例、Buff 配置与动作 / Buff 特效只预建一次
+-    /// </summary>
+-    private void Prewarm(int characterId)
++    void IBattleSessionView.OnTemplatePrewarmed(CharacterTemplate template)
+     {
+-        if (!CharacterFactory.IsKnown(characterId)) characterId = DefaultCharacterId;
+-        if (!_spawnPool.Prewarm(characterId)) return;
+-        CharacterTemplate template = CharacterFactory.GetTemplate(characterId);
+-        foreach (BuffInfo buff in template.Buffs.Values) World.BuffTable[buff.id] = buff;
+         SceneManager.Instance.PreloadActionEffects(template);
+     }
+ 
+-    /// <summary>
+-    /// 玩家的 EntityId / 阵营 / 输入槽位均取槽位号，保证双端一致
+-    /// </summary>
+-    private ActorView SpawnPlayer(PlayerLoadout loadout, int slot, FPVector3 position, bool facingLeft)
++    void IBattleSessionView.OnFighterSpawned(CharacterObj fighter)
++    {
++        SceneManager.Instance.SpawnView(fighter);
++    }
++
++    void IBattleSessionView.OnFighterRemoved(CharacterObj fighter)
+     {
+-        int characterId = loadout.characterId;
+-        if (!CharacterFactory.IsKnown(characterId))
++        ActorView oldView = ViewManager.Instance.Unregister(fighter.EntityId);
++        if (oldView != null)
+         {
+-            Debug.LogWarning($"[BattleManager] 角色 {characterId} 尚未接入新框架，改用默认角色 {DefaultCharacterId}");
+-            characterId = DefaultCharacterId;
++            oldView.Release();
++            Destroy(oldView.gameObject);
+         }
+-
+-        CharacterObj character = CharacterFactory.Create(characterId, slot, slot, slot, position, facingLeft, loadout.secret);
+-        if (character == null) return null;
+-        character.hpMode = _hpMode;
+-
+-        World.AddCharacter(character);
+-        _characters.Add(character);
+-        Prewarm(character.CharacterId);
+-        return SceneManager.Instance.SpawnView(character);
++        Destroy(fighter.gameObject);
+     }
+ 
+     /// <summary>
+@@ -382,86 +353,44 @@ public void FillBotInput(uint frameId, InputFrame frame)
+             Training.FillDummyInput(frameId, frame);
+             return;
+         }
+-        if (_bot == null || _p2 == null || _p1 == null) return;
+-        _bot.Think(_p2, _p1, frameId, frame);
++        CharacterObj p1 = P1, p2 = P2;
++        if (_bot == null || p2 == null || p1 == null) return;
++        _bot.Think(p2, p1, frameId, frame);
+     }
+ 
+     public void OnBattleTick(RoomFrame frame)
+     {
+-        if (!GameFlow.Instance.IsGameRunning || World == null) return;
++        if (!GameFlow.Instance.IsGameRunning || Session == null) return;
+ 
+-        if (Match != null) World.InputLocked = Match.InputLocked;
+-        bool teleported = Training != null && Training.BeforeTick();
+-        World.Tick(frame);
+-        Training?.AfterTick(World);
+-        if (Match != null) TickMatch();
++        BattleTickEvents events = Session.Tick(frame);
++        if ((events & BattleTickEvents.FightersSwapped) != 0) OnFightersSwapped();
++        if ((events & BattleTickEvents.MatchFinished) != 0 && IsOnline)
++        {
++            LockstepManager.Instance.ReportGameOver(Session.WinnerSlot, Session.HpOf(P1Slot), Session.HpOf(P2Slot));
++        }
+         SceneManager.Instance.OnLogicTick(World);
+ 
+         // 训练场瞬移：敌人视图直接对齐到新位置，不从旧位置插值滑过去
+-        if (teleported) ViewManager.Instance.GetView(_p2.EntityId)?.SnapToLogic();
++        if ((events & BattleTickEvents.TrainingTeleported) != 0) ViewManager.Instance.GetView(P2.EntityId)?.SnapToLogic();
+     }
+ 
+-    private void TickMatch()
+-    {
+-        Match.Tick(_p1, _p2);
+-        if (Match.TakeSwap(out bool swapP1, out bool swapP2)) SwapFighters(swapP1, swapP2);
+-        if (Match.Phase == MatchPhase.Finished && !_finishReported)
+-        {
+-            _finishReported = true;
+-            int winner = Match.Result == MatchResult.P1Win ? P1Slot : Match.Result == MatchResult.P2Win ? P2Slot : 0;
+-            if (IsOnline) LockstepManager.Instance.ReportGameOver(winner, HpOf(_p1), HpOf(_p2));
+-        }
+-    }
+-
+-    private static int HpOf(CharacterObj character) => character != null ? (int)character.Hp : 0;
+-
+     /// <summary>
+-    /// 回合换人 (对局换人帧，Tick 之后执行)：清掉全部生成物；负者 (平局双方) 换成阵容中的下一个 (继承其剩余查克拉)，胜者回到出生点并保留状态
++    /// 换人之后 (会话已替换出战角色并创建视图)：更新本机角色与界面，留场角色的视图直接对齐到出生点，不从旧位置滑过去
+     /// </summary>
+-    private void SwapFighters(bool swapP1, bool swapP2)
++    private void OnFightersSwapped()
+     {
+-        World.ClearSpawns();
+-        if (swapP1) _p1 = ReplaceFighter(_p1, P1Lineup[Match.P1Index], P1Slot, P1Spawn, false);
+-        else _p1?.ResetForRound(P1Spawn, false);
+-        if (swapP2) _p2 = ReplaceFighter(_p2, P2Lineup[Match.P2Index], P2Slot, P2Spawn, true);
+-        else _p2?.ResetForRound(P2Spawn, true);
+-
+-        _p1Loadout = P1Lineup[Match.P1Index];
+-        _p2Loadout = P2Lineup[Match.P2Index];
+-        LocalCharacter = LocalSlot == P2Slot ? _p2 : _p1;
++        _p1Loadout = Session.P1Loadout;
++        _p2Loadout = Session.P2Loadout;
++        LocalCharacter = LocalSlot == P2Slot ? P2 : P1;
+         _bot?.Reset();
+         RosterVersion++;
+ 
+-        // 留场角色的视图直接对齐到出生点，不从旧位置滑过去
+-        foreach (CharacterObj fighter in new[] { _p1, _p2 })
++        foreach (CharacterObj fighter in new[] { P1, P2 })
+         {
+             if (fighter != null) ViewManager.Instance.GetView(fighter.EntityId)?.SnapToLogic();
+         }
+     }
+ 
+-    private CharacterObj ReplaceFighter(CharacterObj old, PlayerLoadout next, int slot, FPVector3 position, bool facingLeft)
+-    {
+-        int chakra = -1;
+-        if (old != null)
+-        {
+-            if (old.Skills != null) chakra = old.Skills.Chakra;
+-            World.RemoveCharacter(old);
+-            _characters.Remove(old);
+-            ActorView oldView = ViewManager.Instance.Unregister(old.EntityId);
+-            if (oldView != null)
+-            {
+-                oldView.Release();
+-                Destroy(oldView.gameObject);
+-            }
+-            Destroy(old.gameObject);
+-        }
+-        ActorView view = SpawnPlayer(next, slot, position, facingLeft);
+-        CharacterObj fighter = view != null ? view.Character : null;
+-        // 查克拉随阵容继承 (新角色查克拉上限不同时按其上限截断)
+-        if (fighter != null && fighter.Skills != null && chakra >= 0) fighter.Skills.SetChakra(chakra);
+-        return fighter;
+-    }
+-
+     /// <summary>
+     /// 清理战斗 (GameFlow.ExitBattle 在 Loading 中执行)：停止帧同步与网络，销毁角色、场景视图、地图与特效
+     /// </summary>
+@@ -478,22 +407,20 @@ public IEnumerator CleanupRoutine()
+             KcpNetworkManager.Instance.Disconnect();
+         }
+ 
+-        World = null;
+-        Match = null;
++        BattleSession session = Session;
++        Session = null;
+         LocalCharacter = null;
+-        Training = null;
+         _bot = null;
+-        _p1 = null;
+-        _p2 = null;
+         CameraControllor.Instance.ResetView();
+         SceneManager.Instance.Clear();
+-        foreach (CharacterObj character in _characters)
++        if (session != null)
+         {
+-            if (character != null) Destroy(character.gameObject);
++            foreach (CharacterObj character in session.Fighters)
++            {
++                if (character != null) Destroy(character.gameObject);
++            }
++            session.Dispose();
+         }
+-        _characters.Clear();
+-        _spawnPool?.Dispose();
+-        _spawnPool = null;
+         CharacterFactory.ClearTemplates();
+ 
+         MapManager.Instance.ClearMap();
+diff --git a/Assets/Scripts/Game/Core/BattleSession.cs b/Assets/Scripts/Game/Core/BattleSession.cs
+new file mode 100644
+index 0000000..48c9919
+--- /dev/null
++++ b/Assets/Scripts/Game/Core/BattleSession.cs
+@@ -0,0 +1,277 @@
++using System;
++using System.Collections.Generic;
++using KiHan.Config;
++using KiHan.Logic.AI;
++using KiHan.Math;
++using TrueSync;
++using UnityEngine;
++
++namespace KiHan.Logic
++{
++    /// <summary>
++    /// 对局会话的表现层回调 (BattleManager 实现；无头客户端与服务器校验器不需要，传 null)。
++    /// 回调在逻辑流程中的固定位置同步调用，只能做表现 (加载特效、创建 / 销毁视图)，不能修改逻辑状态
++    /// </summary>
++    public interface IBattleSessionView
++    {
++        /// <summary>某角色的模板首次预建 (生成物实例已预建、Buff 已登记)：预载动作 / Buff 特效</summary>
++        void OnTemplatePrewarmed(CharacterTemplate template);
++
++        /// <summary>出战角色已加入世界并完成预建：创建视图</summary>
++        void OnFighterSpawned(CharacterObj fighter);
++
++        /// <summary>出战角色被换下并已移出世界：销毁视图与对象</summary>
++        void OnFighterRemoved(CharacterObj fighter);
++    }
++
++    /// <summary>
++    /// 一个逻辑帧内发生的、表现层需要处理的事件
++    /// </summary>
++    [Flags]
++    public enum BattleTickEvents
++    {
++        None = 0,
++        /// <summary>训练场瞬移：敌人视图直接对齐新位置</summary>
++        TrainingTeleported = 1,
++        /// <summary>3v3 换人：负者换成阵容中的下一个，留场者回到出生点</summary>
++        FightersSwapped = 2,
++        /// <summary>对局刚结束 (只在结束的那一帧给出一次)，结果见 WinnerSlot</summary>
++        MatchFinished = 4,
++    }
++
++    /// <summary>
++    /// 对局会话：一局战斗的全部逻辑 (纯 C#，Unity 客户端、无头客户端、服务器校验器共用)。
++    /// - 开局：建 BattleWorld 与生成物池，登记秘卷 Buff；3v3 预建双方阵容全部角色 (生成物实例、角色 Buff)，按槽位生成 P1 / P2
++    ///   (EntityId = 阵营 = 输入槽位 = game_id)
++    /// - 每帧：World.InputLocked = Match.InputLocked → (训练场 BeforeTick) → World.Tick → (训练场 AfterTick) → Match.Tick → 换人 → 结束判定
++    /// - 换人：清掉全部生成物；负者 (平局双方) 换成阵容中的下一个并继承查克拉，留场者回到出生点
++    /// 同一阵容与同一组确认帧在任何一端得到相同的逐帧状态 (ComputeStateHash 比对)
++    /// </summary>
++    public sealed class BattleSession
++    {
++        public const int P1Slot = 1;
++        public const int P2Slot = 2;
++
++        /// <summary>未接入的角色 ID 改用的默认角色 (鸣人)</summary>
++        public const int DefaultCharacterId = 90001;
++
++        public static readonly FPVector3 P1Spawn = new FPVector3(FP.Parse("-2"), FP.Zero, FP.Zero);
++        public static readonly FPVector3 P2Spawn = new FPVector3(FP.Parse("2"), FP.Zero, FP.Zero);
++
++        private readonly IBattleSessionView _view;
++        private readonly HpMode _hpMode;
++        private readonly List<CharacterObj> _fighters = new List<CharacterObj>();
++
++        public BattleWorld World { get; }
++
++        /// <summary>生成物实例池 (表现层据此预建视图)</summary>
++        public SpawnPool SpawnPool { get; }
++
++        /// <summary>3v3 对局阶段机 (训练场为 null)</summary>
++        public BattleMatch Match { get; private set; }
++
++        /// <summary>单机训练场 (只在训练场存在)</summary>
++        public TrainingSession Training { get; private set; }
++
++        public PlayerLoadout[] P1Lineup { get; private set; } = Array.Empty<PlayerLoadout>();
++        public PlayerLoadout[] P2Lineup { get; private set; } = Array.Empty<PlayerLoadout>();
++
++        /// <summary>当前出战者的出战配置</summary>
++        public PlayerLoadout P1Loadout { get; private set; }
++        public PlayerLoadout P2Loadout { get; private set; }
++
++        public CharacterObj P1 { get; private set; }
++        public CharacterObj P2 { get; private set; }
++
++        /// <summary>本局生成过、尚未换下的出战角色 (退出战斗时由表现层销毁)</summary>
++        public IReadOnlyList<CharacterObj> Fighters => _fighters;
++
++        /// <summary>对局已结束 (3v3 阶段机进入 Finished)</summary>
++        public bool Finished { get; private set; }
++
++        /// <summary>胜者槽位：1 / 2，平局 0 (Finished 后有效)</summary>
++        public int WinnerSlot { get; private set; }
++
++        private BattleSession(MapLogic map, HpMode hpMode, IBattleSessionView view)
++        {
++            _hpMode = hpMode;
++            _view = view;
++            World = new BattleWorld(map);
++            SpawnPool = new SpawnPool();
++            World.Spawner = SpawnPool;
++            // 秘卷的 Buff 与角色无关，开局全部登记 (角色的 Buff 在预建角色时登记)
++            var scrollBuffs = new List<BuffInfo>();
++            SecretScrollRegistry.CollectBuffs(scrollBuffs);
++            foreach (BuffInfo buff in scrollBuffs) World.BuffTable[buff.id] = buff;
++        }
++
++        /// <summary>
++        /// 3v3 车轮战 (人机对战 / 联机)：双方阵容全部角色的模板与生成物在开局预建 (换人时不再加载)，各自第一人出战。
++        /// 阵容不能为空；回合数按较短的阵容计
++        /// </summary>
++        public static BattleSession CreateMatch(MapLogic map, PlayerLoadout[] p1Lineup, PlayerLoadout[] p2Lineup, HpMode hpMode, IBattleSessionView view = null)
++        {
++            if (p1Lineup == null || p1Lineup.Length == 0 || p2Lineup == null || p2Lineup.Length == 0)
++            {
++                throw new ArgumentException("[BattleSession] 双方阵容都不能为空");
++            }
++            var session = new BattleSession(map, hpMode, view);
++            session.P1Lineup = p1Lineup;
++            session.P2Lineup = p2Lineup;
++            foreach (PlayerLoadout loadout in p1Lineup) session.Prewarm(loadout.characterId);
++            foreach (PlayerLoadout loadout in p2Lineup) session.Prewarm(loadout.characterId);
++            session.Match = new BattleMatch(System.Math.Min(p1Lineup.Length, p2Lineup.Length));
++            session.SpawnFighters(p1Lineup[0], p2Lineup[0]);
++            return session;
++        }
++
++        /// <summary>
++        /// 单机训练场：1v1，不分回合；敌人由训练场面板与人机操控
++        /// </summary>
++        public static BattleSession CreateTraining(MapLogic map, PlayerLoadout p1, PlayerLoadout p2, HpMode hpMode, IBattleSessionView view = null)
++        {
++            var session = new BattleSession(map, hpMode, view);
++            session.SpawnFighters(p1, p2);
++            if (session.P1 != null && session.P2 != null)
++            {
++                session.Training = new TrainingSession(session.P1, session.P2, hpMode, MeleeBotBrain.Create());
++            }
++            return session;
++        }
++
++        /// <summary>
++        /// 执行一个确认帧
++        /// </summary>
++        public BattleTickEvents Tick(RoomFrame frame)
++        {
++            BattleTickEvents events = BattleTickEvents.None;
++            if (Match != null) World.InputLocked = Match.InputLocked;
++            if (Training != null && Training.BeforeTick()) events |= BattleTickEvents.TrainingTeleported;
++            World.Tick(frame);
++            Training?.AfterTick(World);
++            if (Match != null) events |= TickMatch();
++            return events;
++        }
++
++        /// <summary>
++        /// 逻辑状态哈希 (FNV-1a 64，见 BattleStateHash)：联机双端与服务器逐帧比对
++        /// </summary>
++        public ulong ComputeStateHash()
++        {
++            return BattleStateHash.Compute(World, Match);
++        }
++
++        /// <summary>该槽位当前出战的角色</summary>
++        public CharacterObj FighterOf(int slot)
++        {
++            return slot == P2Slot ? P2 : P1;
++        }
++
++        /// <summary>该槽位当前出战者的剩余血量 (取整；没有角色为 0)</summary>
++        public int HpOf(int slot)
++        {
++            CharacterObj fighter = FighterOf(slot);
++            return fighter != null ? (int)fighter.Hp : 0;
++        }
++
++        /// <summary>
++        /// 退出战斗：销毁全部生成物实例 (出战角色由表现层按 Fighters 销毁)
++        /// </summary>
++        public void Dispose()
++        {
++            SpawnPool.Dispose();
++        }
++
++        private BattleTickEvents TickMatch()
++        {
++            BattleTickEvents events = BattleTickEvents.None;
++            Match.Tick(P1, P2);
++            if (Match.TakeSwap(out bool swapP1, out bool swapP2))
++            {
++                SwapFighters(swapP1, swapP2);
++                events |= BattleTickEvents.FightersSwapped;
++            }
++            if (Match.Phase == MatchPhase.Finished && !Finished)
++            {
++                Finished = true;
++                WinnerSlot = Match.Result == MatchResult.P1Win ? P1Slot : Match.Result == MatchResult.P2Win ? P2Slot : 0;
++                events |= BattleTickEvents.MatchFinished;
++            }
++            return events;
++        }
++
++        private void SpawnFighters(PlayerLoadout p1, PlayerLoadout p2)
++        {
++            P1Loadout = p1;
++            P2Loadout = p2;
++            P1 = SpawnFighter(p1, P1Slot, P1Spawn, facingLeft: false);
++            P2 = SpawnFighter(p2, P2Slot, P2Spawn, facingLeft: true);
++        }
++
++        /// <summary>
++        /// 同一角色的生成物实例与 Buff 配置只预建一次
++        /// </summary>
++        private void Prewarm(int characterId)
++        {
++            if (!CharacterFactory.IsKnown(characterId)) characterId = DefaultCharacterId;
++            if (!SpawnPool.Prewarm(characterId)) return;
++            CharacterTemplate template = CharacterFactory.GetTemplate(characterId);
++            foreach (BuffInfo buff in template.Buffs.Values) World.BuffTable[buff.id] = buff;
++            _view?.OnTemplatePrewarmed(template);
++        }
++
++        /// <summary>
++        /// 玩家的 EntityId / 阵营 / 输入槽位均取槽位号，保证双端一致
++        /// </summary>
++        private CharacterObj SpawnFighter(PlayerLoadout loadout, int slot, FPVector3 position, bool facingLeft)
++        {
++            int characterId = loadout.characterId;
++            if (!CharacterFactory.IsKnown(characterId))
++            {
++                Debug.LogWarning($"[BattleSession] 角色 {characterId} 尚未接入新框架，改用默认角色 {DefaultCharacterId}");
++                characterId = DefaultCharacterId;
++            }
++
++            CharacterObj character = CharacterFactory.Create(characterId, slot, slot, slot, position, facingLeft, loadout.secret);
++            if (character == null) return null;
++            character.hpMode = _hpMode;
++
++            World.AddCharacter(character);
++            _fighters.Add(character);
++            Prewarm(character.CharacterId);
++            _view?.OnFighterSpawned(character);
++            return character;
++        }
++
++        /// <summary>
++        /// 回合换人 (对局换人帧，Tick 之后执行)：清掉全部生成物；负者 (平局双方) 换成阵容中的下一个 (继承其剩余查克拉)，胜者回到出生点并保留状态
++        /// </summary>
++        private void SwapFighters(bool swapP1, bool swapP2)
++        {
++            World.ClearSpawns();
++            if (swapP1) P1 = ReplaceFighter(P1, P1Lineup[Match.P1Index], P1Slot, P1Spawn, false);
++            else P1?.ResetForRound(P1Spawn, false);
++            if (swapP2) P2 = ReplaceFighter(P2, P2Lineup[Match.P2Index], P2Slot, P2Spawn, true);
++            else P2?.ResetForRound(P2Spawn, true);
++
++            P1Loadout = P1Lineup[Match.P1Index];
++            P2Loadout = P2Lineup[Match.P2Index];
++        }
++
++        private CharacterObj ReplaceFighter(CharacterObj old, PlayerLoadout next, int slot, FPVector3 position, bool facingLeft)
++        {
++            int chakra = -1;
++            if (old != null)
++            {
++                if (old.Skills != null) chakra = old.Skills.Chakra;
++                World.RemoveCharacter(old);
++                _fighters.Remove(old);
++                _view?.OnFighterRemoved(old);
++            }
++            CharacterObj fighter = SpawnFighter(next, slot, position, facingLeft);
++            // 查克拉随阵容继承 (新角色查克拉上限不同时按其上限截断)
++            if (fighter != null && fighter.Skills != null && chakra >= 0) fighter.Skills.SetChakra(chakra);
++            return fighter;
++        }
++    }
++}
+diff --git a/Tests/LogicTests/LogicSources.props b/Tests/LogicTests/LogicSources.props
+index 82c3dc9..89034eb 100644
+--- a/Tests/LogicTests/LogicSources.props
++++ b/Tests/LogicTests/LogicSources.props
+@@ -12,7 +12,7 @@
+     <Compile Include="$(Scripts)3rd/FixedMath/*.cs" />
+     <Compile Include="$(Scripts)Game/Math/FPMathFacade.cs" />
+     <Compile Include="$(Scripts)Game/Character/**/*.cs" />
+-    <Compile Include="$(Scripts)Game/Core/BattleWorld.cs;$(Scripts)Game/Core/BattleMatch.cs;$(Scripts)Game/Core/CharacterFactory.cs;$(Scripts)Game/Core/BattleStateHash.cs" />
++    <Compile Include="$(Scripts)Game/Core/BattleWorld.cs;$(Scripts)Game/Core/BattleMatch.cs;$(Scripts)Game/Core/CharacterFactory.cs;$(Scripts)Game/Core/BattleStateHash.cs;$(Scripts)Game/Core/BattleSession.cs" />
+     <Compile Include="$(Scripts)Config/CharacterManifest.cs;$(Scripts)Config/CharacterRegistry.cs;$(Scripts)Config/SecretScrollRegistry.cs;$(Scripts)Config/PlayerLoadout.cs" />
+     <Compile Include="$(Scripts)Game/Physics/*.cs;$(Scripts)Game/Method/*.cs" />
+     <Compile Include="$(Scripts)Game/LogicCommon.cs;$(Scripts)Game/GameConfig.cs;$(Scripts)Game/MapLogic.cs" />
+diff --git a/Tests/LogicTests/Session/ReferenceBattle.cs b/Tests/LogicTests/Session/ReferenceBattle.cs
+new file mode 100644
+index 0000000..1f457c6
+--- /dev/null
++++ b/Tests/LogicTests/Session/ReferenceBattle.cs
+@@ -0,0 +1,166 @@
++using System;
++using System.Collections.Generic;
++using KiHan.Config;
++using KiHan.Logic;
++using KiHan.Logic.AI;
++using KiHan.Math;
++using TrueSync;
++using UnityEngine;
++
++/// <summary>
++/// 对照基准：基线 server-base-v1 中 BattleManager 的逻辑部分逐行转写 (LoadBattle / Prewarm / SpawnPlayer / OnBattleTick / TickMatch /
++/// SwapFighters / ReplaceFighter)，只去掉表现层调用 (地图加载、视图、镜头、特效、HUD、网络上报改为记录)。
++/// 用于证明 BattleSession 抽取前后同一阵容与同一组输入的逐帧状态完全一致。不要随 BattleSession 修改：它代表抽取前的行为
++/// </summary>
++sealed class ReferenceBattle
++{
++    private const int DefaultCharacterId = 90001;
++    private const int P1Slot = 1;
++    private const int P2Slot = 2;
++    private static readonly FPVector3 P1Spawn = new FPVector3(FP.Parse("-2"), FP.Zero, FP.Zero);
++    private static readonly FPVector3 P2Spawn = new FPVector3(FP.Parse("2"), FP.Zero, FP.Zero);
++
++    public BattleWorld World { get; private set; }
++    public BattleMatch Match { get; private set; }
++    public PlayerLoadout[] P1Lineup { get; private set; } = Array.Empty<PlayerLoadout>();
++    public PlayerLoadout[] P2Lineup { get; private set; } = Array.Empty<PlayerLoadout>();
++    public CharacterObj P1 => _p1;
++    public CharacterObj P2 => _p2;
++    public TrainingSession Training { get; private set; }
++
++    /// <summary>对局结束时上报的结果 (原为联机 ReportGameOver)；未结束为 -1</summary>
++    public int ReportedWinner = -1;
++    public int ReportedHp1;
++    public int ReportedHp2;
++
++    private readonly bool _training;
++    private readonly List<CharacterObj> _characters = new List<CharacterObj>();
++    private SpawnPool _spawnPool;
++    private PlayerLoadout _p1Loadout = new PlayerLoadout { characterId = DefaultCharacterId };
++    private PlayerLoadout _p2Loadout = new PlayerLoadout { characterId = DefaultCharacterId };
++    private CharacterObj _p1;
++    private CharacterObj _p2;
++    private HpMode _hpMode;
++    private bool _finishReported;
++
++    /// <summary>3v3 (人机对战 / 联机)</summary>
++    public ReferenceBattle(PlayerLoadout[] p1Lineup, PlayerLoadout[] p2Lineup, HpMode hpMode)
++    {
++        P1Lineup = p1Lineup;
++        P2Lineup = p2Lineup;
++        _hpMode = hpMode;
++        LoadBattle();
++    }
++
++    /// <summary>单机训练场</summary>
++    public ReferenceBattle(PlayerLoadout p1, PlayerLoadout p2, HpMode hpMode)
++    {
++        _training = true;
++        _p1Loadout = p1;
++        _p2Loadout = p2;
++        _hpMode = hpMode;
++        LoadBattle();
++    }
++
++    private void LoadBattle()
++    {
++        World = new BattleWorld(new MapLogic());
++        _spawnPool = new SpawnPool();
++        World.Spawner = _spawnPool;
++        var scrollBuffs = new List<BuffInfo>();
++        SecretScrollRegistry.CollectBuffs(scrollBuffs);
++        foreach (BuffInfo buff in scrollBuffs) World.BuffTable[buff.id] = buff;
++
++        Match = null;
++        Training = null;
++        _finishReported = false;
++        if (!_training)
++        {
++            foreach (PlayerLoadout loadout in P1Lineup) Prewarm(loadout.characterId);
++            foreach (PlayerLoadout loadout in P2Lineup) Prewarm(loadout.characterId);
++            Match = new BattleMatch(Mathf.Min(P1Lineup.Length, P2Lineup.Length));
++            _p1Loadout = P1Lineup[0];
++            _p2Loadout = P2Lineup[0];
++        }
++
++        _p1 = SpawnPlayer(_p1Loadout, P1Slot, P1Spawn, facingLeft: false);
++        _p2 = SpawnPlayer(_p2Loadout, P2Slot, P2Spawn, facingLeft: true);
++        if (_training && _p1 != null && _p2 != null) Training = new TrainingSession(_p1, _p2, _hpMode, MeleeBotBrain.Create());
++    }
++
++    private void Prewarm(int characterId)
++    {
++        if (!CharacterFactory.IsKnown(characterId)) characterId = DefaultCharacterId;
++        if (!_spawnPool.Prewarm(characterId)) return;
++        CharacterTemplate template = CharacterFactory.GetTemplate(characterId);
++        foreach (BuffInfo buff in template.Buffs.Values) World.BuffTable[buff.id] = buff;
++    }
++
++    private CharacterObj SpawnPlayer(PlayerLoadout loadout, int slot, FPVector3 position, bool facingLeft)
++    {
++        int characterId = loadout.characterId;
++        if (!CharacterFactory.IsKnown(characterId)) characterId = DefaultCharacterId;
++
++        CharacterObj character = CharacterFactory.Create(characterId, slot, slot, slot, position, facingLeft, loadout.secret);
++        if (character == null) return null;
++        character.hpMode = _hpMode;
++
++        World.AddCharacter(character);
++        _characters.Add(character);
++        Prewarm(character.CharacterId);
++        return character;
++    }
++
++    /// <summary>原 OnBattleTick (去掉 GameFlow.IsGameRunning 判断与视图同步)；返回训练场是否瞬移</summary>
++    public bool OnBattleTick(RoomFrame frame)
++    {
++        if (Match != null) World.InputLocked = Match.InputLocked;
++        bool teleported = Training != null && Training.BeforeTick();
++        World.Tick(frame);
++        Training?.AfterTick(World);
++        if (Match != null) TickMatch();
++        return teleported;
++    }
++
++    private void TickMatch()
++    {
++        Match.Tick(_p1, _p2);
++        if (Match.TakeSwap(out bool swapP1, out bool swapP2)) SwapFighters(swapP1, swapP2);
++        if (Match.Phase == MatchPhase.Finished && !_finishReported)
++        {
++            _finishReported = true;
++            int winner = Match.Result == MatchResult.P1Win ? P1Slot : Match.Result == MatchResult.P2Win ? P2Slot : 0;
++            ReportedWinner = winner;
++            ReportedHp1 = HpOf(_p1);
++            ReportedHp2 = HpOf(_p2);
++        }
++    }
++
++    private static int HpOf(CharacterObj character) => character != null ? (int)character.Hp : 0;
++
++    private void SwapFighters(bool swapP1, bool swapP2)
++    {
++        World.ClearSpawns();
++        if (swapP1) _p1 = ReplaceFighter(_p1, P1Lineup[Match.P1Index], P1Slot, P1Spawn, false);
++        else _p1?.ResetForRound(P1Spawn, false);
++        if (swapP2) _p2 = ReplaceFighter(_p2, P2Lineup[Match.P2Index], P2Slot, P2Spawn, true);
++        else _p2?.ResetForRound(P2Spawn, true);
++
++        _p1Loadout = P1Lineup[Match.P1Index];
++        _p2Loadout = P2Lineup[Match.P2Index];
++    }
++
++    private CharacterObj ReplaceFighter(CharacterObj old, PlayerLoadout next, int slot, FPVector3 position, bool facingLeft)
++    {
++        int chakra = -1;
++        if (old != null)
++        {
++            if (old.Skills != null) chakra = old.Skills.Chakra;
++            World.RemoveCharacter(old);
++            _characters.Remove(old);
++        }
++        CharacterObj fighter = SpawnPlayer(next, slot, position, facingLeft);
++        if (fighter != null && fighter.Skills != null && chakra >= 0) fighter.Skills.SetChakra(chakra);
++        return fighter;
++    }
++}
+diff --git a/Tests/LogicTests/Session/Session.csproj b/Tests/LogicTests/Session/Session.csproj
+index ae74942..76bc1d3 100644
+--- a/Tests/LogicTests/Session/Session.csproj
++++ b/Tests/LogicTests/Session/Session.csproj
+@@ -1,5 +1,5 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+   <Import Project="../LogicSources.props" />
+   <PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
+-  <ItemGroup><Compile Include="SessionTest.cs;../Shared/DevRoster.cs" /></ItemGroup>
++  <ItemGroup><Compile Include="SessionTest.cs;ReferenceBattle.cs;../Shared/DevRoster.cs" /></ItemGroup>
+ </Project>
+diff --git a/Tests/LogicTests/Session/SessionTest.cs b/Tests/LogicTests/Session/SessionTest.cs
+index e53ff5a..7fc7041 100644
+--- a/Tests/LogicTests/Session/SessionTest.cs
++++ b/Tests/LogicTests/Session/SessionTest.cs
+@@ -1,5 +1,6 @@
+ using System;
+ using System.Collections.Generic;
++using KiHan.Config;
+ using KiHan.Logic;
+ using KiHan.Logic.AI;
+ using KiHan.Math;
+@@ -57,6 +58,153 @@ public void Step(uint f)
+         }
+     }
+ 
++    enum InputMode { Bot, Random }
++
++    /// <summary>每帧的双方输入：人机按 session 一侧的状态思考，随机输入为定种 LCG；同一份输入同时喂给两边</summary>
++    sealed class InputDriver
++    {
++        private readonly InputMode _mode;
++        private readonly IBotBrain _b1 = MeleeBotBrain.Create();
++        private readonly IBotBrain _b2 = MeleeBotBrain.Create();
++        private ulong _state;
++        public readonly RoomFrame Frame = new RoomFrame { InputFrames = new Dictionary<byte, InputFrame> { [1] = new InputFrame(), [2] = new InputFrame() } };
++
++        public InputDriver(InputMode mode, ulong seed)
++        {
++            _mode = mode;
++            _state = seed * 6364136223846793005UL + 1442695040888963407UL;
++        }
++
++        private uint Next()
++        {
++            _state = _state * 6364136223846793005UL + 1442695040888963407UL;
++            return (uint)(_state >> 33);
++        }
++
++        public void Fill(uint f, CharacterObj p1, CharacterObj p2)
++        {
++            Frame.FrameId = f;
++            foreach (InputFrame input in Frame.InputFrames.Values) { input.FrameId = f; input.JoyStickDir = JoystickDir.None; input.Buttons = ButtonMask.None; }
++            if (_mode == InputMode.Bot)
++            {
++                if (p1 != null && p2 != null)
++                {
++                    _b1.Think(p1, p2, f, Frame.InputFrames[1]);
++                    _b2.Think(p2, p1, f, Frame.InputFrames[2]);
++                }
++                return;
++            }
++            foreach (InputFrame input in Frame.InputFrames.Values)
++            {
++                uint r = Next();
++                input.JoyStickDir = (r & 15) < 8 ? (byte)(r & 7) : JoystickDir.None;
++                input.Buttons = (r >> 4) % 6 == 0 ? (ButtonMask)(1 << (int)((r >> 8) % 7)) : ButtonMask.None;
++            }
++        }
++    }
++
++    const int MaxMatchFrames = 10 * 60 * 30;
++
++    static void CompareMatch(string name, PlayerLoadout[] p1, PlayerLoadout[] p2, InputMode mode, ulong seed)
++    {
++        var reference = new ReferenceBattle(p1, p2, HpMode.Normal);
++        var view = new RecordingView();
++        BattleSession session = BattleSession.CreateMatch(new MapLogic(), p1, p2, HpMode.Normal, view);
++        var driver = new InputDriver(mode, seed);
++        int mismatch = -1, swaps = 0, finishedAt = -1, finishedEvents = 0;
++        ulong last = 0;
++        for (uint f = 1; f <= MaxMatchFrames && finishedAt < 0; f++)
++        {
++            driver.Fill(f, session.P1, session.P2);
++            reference.OnBattleTick(driver.Frame);
++            BattleTickEvents events = session.Tick(driver.Frame);
++            if ((events & BattleTickEvents.FightersSwapped) != 0) swaps++;
++            if ((events & BattleTickEvents.MatchFinished) != 0) { finishedEvents++; finishedAt = (int)f; }
++            ulong hr = BattleStateHash.Compute(reference.World, reference.Match);
++            last = session.ComputeStateHash();
++            if (mismatch < 0 && hr != last) mismatch = (int)f;
++        }
++        // 结束后再跑 30 帧：不再重复给出结束事件
++        for (uint f = (uint)finishedAt + 1; finishedAt > 0 && f <= (uint)finishedAt + 30; f++)
++        {
++            driver.Fill(f, session.P1, session.P2);
++            reference.OnBattleTick(driver.Frame);
++            if ((session.Tick(driver.Frame) & BattleTickEvents.MatchFinished) != 0) finishedEvents++;
++            if (mismatch < 0 && BattleStateHash.Compute(reference.World, reference.Match) != session.ComputeStateHash()) mismatch = (int)f;
++        }
++        bool sameResult = session.Finished && reference.ReportedWinner == session.WinnerSlot
++            && reference.ReportedHp1 == session.HpOf(BattleSession.P1Slot) && reference.ReportedHp2 == session.HpOf(BattleSession.P2Slot);
++        Check(mismatch < 0 && sameResult && finishedEvents == 1 && swaps == session.Match.Round - 1,
++            $"{name}: {finishedAt} 帧结束，回合 {session.Match.Round}，换人 {swaps} 次，胜者 {session.WinnerSlot} (基准 {reference.ReportedWinner})，" +
++            $"血量 {session.HpOf(1)}/{session.HpOf(2)} (基准 {reference.ReportedHp1}/{reference.ReportedHp2})，首个不一致帧 {mismatch}，结束事件 {finishedEvents} 次，最终哈希 {last:x16}");
++        // 每次换人移除 1~2 人 (平局双方都换)，每移除一人生成一人；模板按不同角色各预建一次
++        Check(view.Spawned == view.Removed + 2 && view.Removed >= swaps && view.Removed <= swaps * 2 && view.Prewarmed == DistinctIds(p1, p2) && view.OrderOk,
++            $"{name}: 表现回调 生成 {view.Spawned} / 移除 {view.Removed} / 模板预建 {view.Prewarmed} (不同角色 {DistinctIds(p1, p2)})，换人时先移除后生成: {view.OrderOk}");
++    }
++
++    static int DistinctIds(PlayerLoadout[] a, PlayerLoadout[] b)
++    {
++        var ids = new HashSet<int>();
++        foreach (PlayerLoadout l in a) ids.Add(l.characterId);
++        foreach (PlayerLoadout l in b) ids.Add(l.characterId);
++        return ids.Count;
++    }
++
++    static void CompareTraining()
++    {
++        var p1 = new PlayerLoadout { characterId = DevRoster.Melee, secret = DevRoster.Scroll };
++        var p2 = new PlayerLoadout { characterId = DevRoster.Ranged };
++        var reference = new ReferenceBattle(p1, p2, HpMode.Refill);
++        BattleSession session = BattleSession.CreateTraining(new MapLogic(), p1, p2, HpMode.Refill);
++        IBotBrain brain1 = MeleeBotBrain.Create();
++        var frameRef = new RoomFrame { InputFrames = new Dictionary<byte, InputFrame> { [1] = new InputFrame(), [2] = new InputFrame() } };
++        var frameSes = new RoomFrame { InputFrames = new Dictionary<byte, InputFrame> { [1] = new InputFrame(), [2] = new InputFrame() } };
++        reference.Training.AutoAttack = session.Training.AutoAttack = true;
++        int mismatch = -1, teleports = 0, teleportMismatch = 0;
++        for (uint f = 1; f <= 1200; f++)
++        {
++            if (f % 300 == 0) { reference.Training.RequestTeleportDummy(); session.Training.RequestTeleportDummy(); }
++            frameRef.FrameId = frameSes.FrameId = f;
++            foreach (var fr in new[] { frameRef, frameSes })
++                foreach (InputFrame input in fr.InputFrames.Values) { input.FrameId = f; input.JoyStickDir = JoystickDir.None; input.Buttons = ButtonMask.None; }
++            brain1.Think(session.P1, session.P2, f, frameSes.InputFrames[1]);
++            frameRef.InputFrames[1].JoyStickDir = frameSes.InputFrames[1].JoyStickDir;
++            frameRef.InputFrames[1].Buttons = frameSes.InputFrames[1].Buttons;
++            reference.Training.FillDummyInput(f, frameRef.InputFrames[2]);
++            session.Training.FillDummyInput(f, frameSes.InputFrames[2]);
++            bool tr = reference.OnBattleTick(frameRef);
++            bool ts = (session.Tick(frameSes) & BattleTickEvents.TrainingTeleported) != 0;
++            if (ts) teleports++;
++            if (tr != ts) teleportMismatch++;
++            if (mismatch < 0 && BattleStateHash.Compute(reference.World, null) != session.ComputeStateHash()) mismatch = (int)f;
++        }
++        Check(mismatch < 0 && teleportMismatch == 0 && teleports == 4 && session.Match == null && !session.Finished,
++            $"训练场 (无限血、自动攻击、每 300 帧瞬移) 1200 帧: 首个不一致帧 {mismatch}，瞬移 {teleports}/4 次 (与基准不一致 {teleportMismatch})");
++    }
++
++    /// <summary>记录表现回调的次数与顺序</summary>
++    sealed class RecordingView : IBattleSessionView
++    {
++        public int Prewarmed, Spawned, Removed;
++        public bool OrderOk = true;
++        private bool _pendingSpawn;
++
++        public void OnTemplatePrewarmed(CharacterTemplate template) => Prewarmed++;
++
++        public void OnFighterSpawned(CharacterObj fighter)
++        {
++            Spawned++;
++            _pendingSpawn = false;
++        }
++
++        public void OnFighterRemoved(CharacterObj fighter)
++        {
++            if (_pendingSpawn) OrderOk = false;
++            Removed++;
++            _pendingSpawn = true;
++        }
++    }
++
+     static int Main()
+     {
+         DevRoster.Install();
+@@ -103,6 +251,18 @@ static int Main()
+             Check(allocated == 0, $"1000 次计算托管分配 {allocated} bytes (预期 0)，sink={sink & 1}");
+         }
+ 
++        Console.WriteLine("== 3. BattleSession 与抽取前的 BattleManager 逻辑 (ReferenceBattle) 逐帧一致 ==");
++        {
++            PlayerLoadout[] a = DevRoster.Lineup(DevRoster.Melee, DevRoster.Ranged, DevRoster.Heavy);
++            PlayerLoadout[] b = DevRoster.Lineup(DevRoster.Heavy, DevRoster.Melee, DevRoster.Ranged);
++            CompareMatch("3v3 人机对打", a, b, InputMode.Bot, 0);
++            CompareMatch("3v3 定种随机输入 (seed 7)", a, b, InputMode.Random, 7);
++            CompareMatch("3v3 定种随机输入 (seed 20261209)", b, a, InputMode.Random, 20261209);
++            CompareMatch("2v3 人机对打 (回合数按较短阵容)", DevRoster.Lineup(DevRoster.Ranged, DevRoster.Heavy), a, InputMode.Bot, 0);
++            CompareMatch("1v1 同角色镜像", DevRoster.Lineup(DevRoster.Melee), DevRoster.Lineup(DevRoster.Melee), InputMode.Bot, 0);
++            CompareTraining();
++        }
++
+         Console.WriteLine(_fail == 0 ? "全部通过" : $"失败 {_fail} 项");
+         return _fail == 0 ? 0 : 1;
+     }
+-- 
+2.43.0
+

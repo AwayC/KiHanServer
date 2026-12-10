@@ -1,0 +1,47 @@
+// KiHan 服务端配置 (字段说明见 README「配置项」；命令行 --Key value 可覆盖，嵌套如 --Kcp.TimeoutMs 8000)
+// 相对路径相对进程工作目录
+{
+  // 端口与地址
+  "HttpPort": 8080,
+  "GatewayPort": 9000,
+  "BattlePort": 8888,
+  "PublicBattleAddr": "",
+
+  // 帧同步
+  "FrameWaitTimeoutMs": 200,
+  "MaxInputLead": 30,
+  "MaxMatchFrames": 18000,
+  "FrameResendIntervalMs": 33,
+  "IllegalPacketLimit": 200,
+  "EnterRoomTimeoutMs": 15000,
+  "PrepareTimeoutMs": 120000,
+  "ResultGraceMs": 3000,
+  "MaxPingPerSecond": 10,
+  "MaxEmojiPerSecond": 3,
+
+  // kcp2k (前 6 项须与客户端共享常量 BattleNetConfig 一致，不一致时启动告警)
+  "Kcp": {
+    "Mtu": 1200,
+    "NoDelay": true,
+    "Interval": 10,
+    "FastResend": 2,
+    "CongestionWindow": false,
+    "TimeoutMs": 10000,
+    "SendWindowSize": 256,
+    "ReceiveWindowSize": 256,
+    "SocketBufferSize": 4194304
+  },
+
+  // 校验器
+  "ValidatorThreads": 0,
+  "Authoritative": true,
+  "LiveClientTag": "",
+
+  // 数据与目录
+  "LogicDataPath": "data/logic_data.json",
+  "ReplayDir": "replays",
+  "DataDir": "data",
+  "AppVersion": "1.0.0",
+  "StatsLogIntervalSec": 30,
+  "LogFile": ""
+}
