@@ -1,10 +1,33 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
-
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    KiHan 服务端：HTTP 登录 / WebSocket 网关 / 大厅 / kcp2k 战斗服 / 权威校验器，一个进程。
+    逻辑与协议代码来自客户端镜像 ClientMirror/KiHan.Logic.csproj (与 Unity 客户端同一份源码)。
+  -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>enable</Nullable>
+    <Nullable>disable</Nullable>
+    <RootNamespace>Naruto.Server</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
   </PropertyGroup>
-
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../ClientMirror/KiHan.Logic.csproj" />
+    <None Include="server.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <!-- 镜像的 vendor tag (CLIENT_SYNC.md 头部「当前 vendor tag」)，编进程序集元数据：线上客户端 tag 不同时不开启权威覆盖 -->
+  <PropertyGroup>
+    <ClientSyncFile>$(MSBuildThisFileDirectory)../CLIENT_SYNC.md</ClientSyncFile>
+    <MirrorVendorTag Condition="Exists('$(ClientSyncFile)')">$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(ClientSyncFile)')), '当前 vendor tag \| `([^`]+)`').Groups[1].Value)</MirrorVendorTag>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>MirrorVendorTag</_Parameter1>
+      <_Parameter2>$(MirrorVendorTag)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
 </Project>
