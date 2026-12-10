@@ -63,6 +63,7 @@ public static class Program
                           $"网络损伤 {opt.Net}，渲染帧 {opt.UpdateHz}Hz，驱动线程 {threads}，logic_version {BattleIdentity.LogicVersion}，data_hash {BattleIdentity.DataHash}");
 
         using var loop = new BattleLoop(threads);
+        var match = new MatchCoordinator(opt.Clients);
         var tasks = new List<Task<PlayerReport>>();
         for (int i = 1; i <= opt.Clients; i++)
         {
@@ -74,7 +75,7 @@ public static class Program
                 "replay" => () => new ReplayInput(replayInput),
                 _ => () => new IdleInput(),
             };
-            var player = new HeadlessPlayer(opt, index, loop, lineup, input);
+            var player = new HeadlessPlayer(opt, index, loop, lineup, input, match);
             tasks.Add(Task.Run(player.RunAsync));
             // 按顺序进入匹配队列 (两两成房)
             if (opt.Clients > 2) Thread.Sleep(5);
@@ -100,7 +101,8 @@ public static class Program
             string finalHash = "-";
             if (any != null && any.LocalFinished && any.Hashes.TryGetValue(any.LocalFinishedFrame, out ulong fh)) finalHash = $"{BattleIdentity.FormatHash(fh)}@{any.LocalFinishedFrame}";
             else if (any != null && any.LastFrame > 0) finalHash = $"{BattleIdentity.FormatHash(any.LastHash)}@{any.LastFrame}";
-            string serverHash = ServerHashAt(summary, any?.LocalFinishedFrame ?? 0) ?? "-";
+            uint hashFrame = any == null ? 0 : any.LocalFinished ? any.LocalFinishedFrame : any.LastFrame;
+            string serverHash = ServerHashAt(summary, hashFrame) ?? "-";
             var parts = new List<string>
             {
                 $"房间 {room.Key}",
@@ -113,7 +115,7 @@ public static class Program
                 BattleRunner b = r.Runner;
                 JsonObject ps = PlayerSummaryOf(summary, r.GameId);
                 string fills = ps?["Fills"]?.GetValue<int>().ToString() ?? "-";
-                string s = $"c{r.Index}({r.GameId}P uid {r.Uid}) 帧 {b?.LastFrame ?? 0} 停等 {b?.Client.Core.StalledSteps ?? 0} " +
+                string s = $"c{r.Index}({r.GameId}P uid {r.Uid})" + (b != null && b.EnterError != 0 ? $" 进房 {b.EnterError}{(r.ExpectedOutcome ? " (符合预期，已被断开)" : "")}" : "") + $" 帧 {b?.LastFrame ?? 0} 停等 {b?.Client.Core.StalledSteps ?? 0} " +
                            $"追帧 {b?.Client.Core.CatchUpSteps ?? 0}次/{b?.Client.Core.CatchUpFrames ?? 0}帧 丢时 {b?.Client.Core.DroppedTimeCount ?? 0} " +
                            $"填充 {fills} RTT {b?.MyRttMs ?? -1}ms 哈希 {r.HashCompared - r.HashMismatched}/{r.HashCompared}" +
                            (b != null && b.LocalFinished ? $" 本地 {(b.LocalWinner == 0 ? "平局" : $"{b.LocalWinner}P 胜")}" : "") +
@@ -200,20 +202,51 @@ public static class Program
 
     private static int VerifyReplay(ClientOptions opt)
     {
-        if (opt.CommandArg == null) throw new ArgumentException("--verify-replay 需要回放文件");
+        if (opt.CommandArg == null) throw new ArgumentException("--verify-replay 需要回放文件或目录");
         LogicDataSet data = LoadData(opt.DataPath);
-        BattleReplay replay = BattleReplay.Load(opt.CommandArg);
-        Console.WriteLine($"回放 {opt.CommandArg}: 来源 {replay.Source}，房间 {replay.RoomId}，logic_version {replay.LogicVersion}，data_hash {replay.DataHash}，" +
+        if (!Directory.Exists(opt.CommandArg)) return VerifyOne(opt.CommandArg, data, verbose: true) ? 0 : 1;
+
+        // 目录：递归重放其中全部 .khrp (每个文件一行)，最后汇总
+        string[] files = Directory.GetFiles(opt.CommandArg, "*.khrp", SearchOption.AllDirectories);
+        Array.Sort(files, StringComparer.Ordinal);
+        if (files.Length == 0) throw new FileNotFoundException($"目录中没有 .khrp 回放: {opt.CommandArg}");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        int failed = 0;
+        foreach (string f in files)
+        {
+            if (!VerifyOne(f, data, verbose: false)) failed++;
+        }
+        Console.WriteLine($"{(failed == 0 ? "VERIFY OK" : "VERIFY FAIL")}: 回放 {files.Length} 个，不一致 {failed} 个，用时 {sw.ElapsedMilliseconds}ms");
+        return failed == 0 ? 0 : 1;
+    }
+
+    private static bool VerifyOne(string path, LogicDataSet data, bool verbose)
+    {
+        BattleReplay replay;
+        try
+        {
+            replay = BattleReplay.Load(path);
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"[FAIL] {path}: 无法读取 ({e.Message})");
+            return false;
+        }
+        if (verbose)
+        {
+            Console.WriteLine($"回放 {path}: 来源 {replay.Source}，房间 {replay.RoomId}，logic_version {replay.LogicVersion}，data_hash {replay.DataHash}，" +
                           $"玩家 {string.Join(" vs ", replay.Players.Select((p, i) => $"{i + 1}P uid {p.Uid} [{string.Join(",", p.Lineup.Select(m => m.characterId))}]"))}，" +
                           $"帧 {replay.FrameCount}，哈希 {replay.Hashes.Count} 个，记录结果 胜者 {replay.WinnerGameId} reason {replay.Reason} 结束帧 {replay.EndFrame}" +
                           (string.IsNullOrEmpty(replay.Note) ? "" : $"，备注 {replay.Note}"));
+        }
         var problems = new List<string>();
         if (replay.LogicVersion != BattleIdentity.LogicVersion) problems.Add($"logic_version 不同 (本端 {BattleIdentity.LogicVersion})");
         if (replay.DataHash != data.DataHash) problems.Add($"data_hash 不同 (本端 {data.DataHash})");
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         ReplayVerifier.Result res = ReplayVerifier.Run(replay);
-        Console.WriteLine($"重放 {res.FramesRun} 帧 ({sw.ElapsedMilliseconds}ms)，比对哈希 {res.HashesChecked} 个，" +
+        if (verbose)
+            Console.WriteLine($"重放 {res.FramesRun} 帧 ({sw.ElapsedMilliseconds}ms)，比对哈希 {res.HashesChecked} 个，" +
                           (res.Ok ? "全部一致" : $"第一个不一致: 帧 {res.FirstMismatchFrame} 回放 {BattleIdentity.FormatHash(res.ExpectedHash)} 重放 {BattleIdentity.FormatHash(res.ActualHash)}") +
                           $"；重放结果 {(res.Finished ? $"帧 {res.FinishedFrame} 结束，胜者 {res.WinnerGameId}，血量 {res.P1Hp}/{res.P2Hp}" : "未结束")}，最终哈希 {BattleIdentity.FormatHash(res.FinalHash)}");
         if (!res.Ok) problems.Add($"帧 {res.FirstMismatchFrame} 哈希不一致");
@@ -223,8 +256,13 @@ public static class Program
             else if (res.WinnerGameId != replay.WinnerGameId || (replay.EndFrame != 0 && res.FinishedFrame != replay.EndFrame))
                 problems.Add($"结果不同: 记录 胜者 {replay.WinnerGameId} 帧 {replay.EndFrame}，重放 胜者 {res.WinnerGameId} 帧 {res.FinishedFrame}");
         }
-        Console.WriteLine(problems.Count == 0 ? "VERIFY OK" : $"VERIFY FAIL: {string.Join("；", problems)}");
-        return problems.Count == 0 ? 0 : 1;
+        if (verbose)
+            Console.WriteLine(problems.Count == 0 ? "VERIFY OK" : $"VERIFY FAIL: {string.Join("；", problems)}");
+        else
+            Console.WriteLine($"[{(problems.Count == 0 ? "OK" : "FAIL")}] {path}: 房间 {replay.RoomId} 帧 {res.FramesRun} 哈希 {res.HashesChecked} 个" +
+                              $" 结果 {(res.Finished ? $"胜者 {res.WinnerGameId}@{res.FinishedFrame}" : "未结束")} (记录 胜者 {replay.WinnerGameId} reason {replay.Reason})" +
+                              $" 最终哈希 {BattleIdentity.FormatHash(res.FinalHash)}" + (problems.Count == 0 ? "" : $" | {string.Join("；", problems)}"));
+        return problems.Count == 0;
     }
 
     private static int ExportDevPack(ClientOptions opt)

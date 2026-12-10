@@ -44,11 +44,13 @@ public sealed class HeadlessPlayer
     private readonly BattleLoop _loop;
     private readonly List<LineupMember> _lineup;
     private readonly Func<IInputSource> _inputFactory;
+    private readonly MatchCoordinator _match;
     private readonly Channel<(ushort cmd, byte[] payload)> _inbox = Channel.CreateUnbounded<(ushort, byte[])>();
     private ClientWebSocket _ws;
 
-    public HeadlessPlayer(ClientOptions opt, int index, BattleLoop loop, List<LineupMember> lineup, Func<IInputSource> inputFactory)
+    public HeadlessPlayer(ClientOptions opt, int index, BattleLoop loop, List<LineupMember> lineup, Func<IInputSource> inputFactory, MatchCoordinator match)
     {
+        _match = match;
         _opt = opt;
         _index = index;
         _loop = loop;
@@ -72,6 +74,7 @@ public sealed class HeadlessPlayer
         }
         finally
         {
+            _match.Leave(this);
             try
             {
                 if (_ws != null && _ws.State == WebSocketState.Open)
@@ -121,14 +124,15 @@ public sealed class HeadlessPlayer
         var (cmd, payload) = await ExpectAsync(30, LobbyCmd.Login, LobbyCmd.CreateRoleNtf);
         if (cmd == LobbyCmd.CreateRoleNtf)
         {
-            string nickname = User;
+            // 昵称 1~16 个字符 (服务器限制)：账号名过长时取其哈希
+            string nickname = User.Length <= 16 ? User : "h" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(User)))[..15].ToLowerInvariant();
             for (int attempt = 0; ; attempt++)
             {
                 Send(LobbyCmd.CreateRole, new CreateRoleReq { nickname = nickname }.Serialize());
                 CreateRoleRsp cr = CreateRoleRsp.Deserialize((await ExpectAsync(30, LobbyCmd.CreateRole)).payload);
                 if (cr.err_code == 0) break;
                 if (cr.err_code != -2201 || attempt >= 3) throw new Exception($"建角失败 {cr.err_code}");
-                nickname = $"{User}_{RandomNumberGenerator.GetInt32(1000)}";
+                nickname = $"{nickname[..System.Math.Min(nickname.Length, 12)]}_{RandomNumberGenerator.GetInt32(1000)}";
             }
             Send(LobbyCmd.Login, new LoginReq().Serialize());
             (cmd, payload) = await ExpectAsync(30, LobbyCmd.Login);
@@ -141,7 +145,9 @@ public sealed class HeadlessPlayer
         Send(LobbyCmd.MatchGame, new MatchGameReq { character_id = _lineup[0].character_id }.Serialize());
         MatchGameRsp mr = MatchGameRsp.Deserialize((await ExpectAsync(30, LobbyCmd.MatchGame)).payload);
         if (mr.err_code != 0) throw new Exception($"匹配请求失败 {mr.err_code}");
-        MatchGameNtf ntf = MatchGameNtf.Deserialize((await ExpectAsync(_opt.TimeoutSec, LobbyCmd.MatchGameNtf)).payload);
+        _match.Waiting(this);
+        MatchGameNtf ntf = MatchGameNtf.Deserialize((await ExpectAsync(_opt.TimeoutSec, _match.TokenOf(this), LobbyCmd.MatchGameNtf)).payload);
+        _match.Leave(this);
         if (ntf.err_code != 0) throw new Exception($"匹配失败 {ntf.err_code}");
         if (!int.TryParse(ntf.room_id, out int roomId)) throw new Exception($"房间号无效 {ntf.room_id}");
         report.RoomId = roomId;
@@ -254,9 +260,12 @@ public sealed class HeadlessPlayer
         _inbox.Writer.TryComplete();
     }
 
-    private async Task<(ushort cmd, byte[] payload)> ExpectAsync(int timeoutSec, params ushort[] cmds)
+    private Task<(ushort cmd, byte[] payload)> ExpectAsync(int timeoutSec, params ushort[] cmds) => ExpectAsync(timeoutSec, CancellationToken.None, cmds);
+
+    private async Task<(ushort cmd, byte[] payload)> ExpectAsync(int timeoutSec, CancellationToken abort, params ushort[] cmds)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSec));
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(abort);
+        cts.CancelAfter(TimeSpan.FromSeconds(timeoutSec));
         try
         {
             while (true)
@@ -264,6 +273,10 @@ public sealed class HeadlessPlayer
                 (ushort cmd, byte[] payload) m = await _inbox.Reader.ReadAsync(cts.Token);
                 if (cmds.Contains(m.cmd)) return m;
             }
+        }
+        catch (OperationCanceledException) when (abort.IsCancellationRequested)
+        {
+            throw new Exception($"同进程内已没有可匹配的对手 (其他客户端已匹配或失败)，放弃等待 {string.Join("/", cmds)}");
         }
         catch (OperationCanceledException)
         {
@@ -283,4 +296,54 @@ public sealed class HeadlessPlayer
     }
 
     private static string Md5Hex(string s) => Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(s))).ToLowerInvariant();
+}
+
+/// <summary>
+/// 同进程多个客户端的匹配协调：所有还没进入战斗的客户端里只剩一个在等匹配时 (其他都已匹配或失败)，取消它的等待，避免等到总超时。
+/// 只用于本进程客户端两两匹配的场景 (--clients 1 时与其他进程匹配，不取消)
+/// </summary>
+public sealed class MatchCoordinator
+{
+    private readonly object _lock = new object();
+    private readonly Dictionary<HeadlessPlayer, CancellationTokenSource> _waiting = new Dictionary<HeadlessPlayer, CancellationTokenSource>();
+    private readonly HashSet<HeadlessPlayer> _left = new HashSet<HeadlessPlayer>();
+    private readonly int _total;
+
+    public MatchCoordinator(int total) => _total = total;
+
+    public void Waiting(HeadlessPlayer p)
+    {
+        lock (_lock)
+        {
+            _waiting[p] = new CancellationTokenSource();
+            Check();
+        }
+    }
+
+    public CancellationToken TokenOf(HeadlessPlayer p)
+    {
+        lock (_lock) return _waiting.TryGetValue(p, out CancellationTokenSource cts) ? cts.Token : CancellationToken.None;
+    }
+
+    /// <summary>已匹配 (收到 1007) 或已失败 / 结束</summary>
+    public void Leave(HeadlessPlayer p)
+    {
+        lock (_lock)
+        {
+            _waiting.Remove(p);
+            _left.Add(p);
+            Check();
+        }
+    }
+
+    private void Check()
+    {
+        // 还可能来排队的 = 总数 - 已离开 - 正在等；全部到齐且只剩 1 个在等 → 它不可能再被本进程的客户端匹配
+        if (_total < 2) return;
+        int pending = _total - _left.Count - _waiting.Count;
+        if (pending == 0 && _waiting.Count == 1)
+        {
+            foreach (CancellationTokenSource cts in _waiting.Values) cts.Cancel();
+        }
+    }
 }

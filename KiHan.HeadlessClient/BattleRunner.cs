@@ -237,7 +237,8 @@ public sealed class BattleRunner
                 report = LocalWinner == 0 ? _client.MyGameId : (LocalWinner == BattleSession.P1Slot ? BattleSession.P2Slot : BattleSession.P1Slot);
                 Log($"[篡改] 2006 谎报胜者 {report} (实际 {LocalWinner})");
             }
-            _client.ReportGameOver(report, LocalP1Hp, LocalP2Hp);
+            if (_opt.NoReport) Log($"[验收] 不发 2006 (本地胜者 {LocalWinner})");
+            else _client.ReportGameOver(report, LocalP1Hp, LocalP2Hp);
         }
     }
 
@@ -261,10 +262,12 @@ public sealed class BattleRunner
     private void OnGameOver(GameOverNtf ntf)
     {
         GameOver = ntf;
-        if (Session != null)
+        if (Session != null && Session.World.FrameId > 0)
         {
+            // 收到 2007 时已执行到的帧：服务器按掉线 / 超帧裁决时会给出同一帧的哈希
             LastHash = Session.ComputeStateHash();
             LastFrame = Session.World.FrameId;
+            Hashes[LastFrame] = LastHash;
         }
         Finish(null);
     }

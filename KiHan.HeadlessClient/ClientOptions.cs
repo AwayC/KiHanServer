@@ -32,11 +32,12 @@ public sealed class ClientOptions
   验收与篡改：
     --tamper-result        第 --tamper-client 个客户端 (默认 1) 在 2006 中谎报胜者
     --tamper-hash          第 --tamper-client 个客户端在 2014 中上报假哈希
+    --no-report            全部客户端都不发 2006 (服务器应在 ResultGraceMs 后按校验器结果结算)
     --fake-version V / --fake-data-hash H   进房时冒充不同的逻辑版本 / 数据包 (应收到 -3005 并被断开)
     --freeze-at-frame N    第 --freeze-client 个客户端 (默认 1) 执行到第 N 帧后不再收发 (模拟进程被杀)
 
 离线：
-  KiHan.HeadlessClient --verify-replay FILE [--data FILE]   不联网重放回放，逐帧比对哈希与结果
+  KiHan.HeadlessClient --verify-replay FILE|DIR [--data FILE]   不联网重放回放 (目录则递归重放其中全部 .khrp)，逐帧比对哈希与结果
   KiHan.HeadlessClient export-dev-pack OUT                 导出开发用逻辑数据包 (DevRoster：代码构造的 3 个角色)
 ";
 
@@ -67,6 +68,7 @@ public sealed class ClientOptions
 
     public bool TamperResult;
     public bool TamperHash;
+    public bool NoReport;
     public int TamperClient = 1;
     public string FakeVersion;
     public string FakeDataHash;
@@ -119,6 +121,7 @@ public sealed class ClientOptions
                 case "--quiet": o.Quiet = true; break;
                 case "--tamper-result": o.TamperResult = true; break;
                 case "--tamper-hash": o.TamperHash = true; break;
+                case "--no-report": o.NoReport = true; break;
                 case "--tamper-client": o.TamperClient = int.Parse(Next()); break;
                 case "--fake-version": o.FakeVersion = Next(); break;
                 case "--fake-data-hash": o.FakeDataHash = Next(); break;
@@ -133,7 +136,7 @@ public sealed class ClientOptions
         if (o.Net.Direction != "both" && o.Net.Direction != "up" && o.Net.Direction != "down") throw new ArgumentException("--impair-dir 只能是 both / up / down");
         if (o.Input != "bot" && o.Input != "random" && o.Input != "idle" && o.Input != "replay") throw new ArgumentException($"未知输入模式 {o.Input}");
         if (o.Input == "replay" && o.ReplayFile == null) throw new ArgumentException("--input replay 需要 --replay-file");
-        o.UserPrefix ??= $"hc{DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 1000000}p{Environment.ProcessId % 10000}";
+        o.UserPrefix ??= $"h{DateTimeOffset.UtcNow.ToUnixTimeSeconds() % 1000000:x}{Environment.ProcessId % 1000}";
         return o;
     }
 
