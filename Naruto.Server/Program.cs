@@ -122,12 +122,9 @@ public static class Program
             return http.HandleAsync(ctx);
         });
 
+        // Ctrl+C / SIGTERM 由宿主 (ConsoleLifetime) 接管并触发 ApplicationStopping
         var stop = new ManualResetEventSlim();
-        Console.CancelKeyPress += (_, e) =>
-        {
-            e.Cancel = true;
-            stop.Set();
-        };
+        app.Lifetime.ApplicationStopping.Register(stop.Set);
         AppDomain.CurrentDomain.ProcessExit += (_, _) => stop.Set();
 
         try
