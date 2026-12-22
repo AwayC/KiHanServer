@@ -1,0 +1,569 @@
+From c07b8ecffc345b21ea7b2f96a8495af096fefdb0 Mon Sep 17 00:00:00 2001
+From: Jwz-git <2653667536@qq.com>
+Date: Wed, 9 Dec 2026 13:25:31 +0000
+Subject: [PATCH] =?UTF-8?q?mirror:=20M-006=20Protobuf=20=E5=B7=A5=E5=85=B7?=
+ =?UTF-8?q?=EF=BC=9A=E8=B7=B3=E8=BF=87=E6=9C=AA=E7=9F=A5=E5=AD=97=E6=AE=B5?=
+ =?UTF-8?q?=E3=80=81uint32=20/=20uint64=E3=80=81=E6=88=AA=E6=96=AD?=
+ =?UTF-8?q?=E6=8A=A5=E9=94=99?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .agents/testing.md                            |   1 +
+ .../Scripts/Managers/Network/GameMessages.cs  |  13 +++
+ .../Scripts/Managers/Network/LobbyMessages.cs |   8 ++
+ Assets/Scripts/Managers/Network/ProtoUtil.cs  | 105 ++++++++++++++++--
+ Tests/LogicTests/LogicSources.props           |   2 +
+ Tests/LogicTests/Protocol/Protocol.csproj     |   7 ++
+ Tests/LogicTests/Protocol/ProtocolTest.cs     |  97 ++++++++++++++++
+ Tests/LogicTests/run_all.ps1                  |   6 +-
+ Tests/LogicTests/run_all.sh                   |   2 +-
+ 9 files changed, 227 insertions(+), 14 deletions(-)
+ create mode 100644 ClientMirror/Tests/LogicTests/Protocol/Protocol.csproj
+ create mode 100644 ClientMirror/Tests/LogicTests/Protocol/ProtocolTest.cs
+
+diff --git a/.agents/testing.md b/.agents/testing.md
+index 4ec7c7e..33abfeb 100644
+--- a/.agents/testing.md
++++ b/.agents/testing.md
+@@ -47,6 +47,7 @@ Tests/LogicTests/
+   Match/               # 3v3 车轮战对局 (BattleMatch)：阶段时长、KO / 时间耗尽 / 平局、换人请求、整场结果与完胜
+   Headless/            # Unity 替身语义：组件生命周期 (AddComponent / SetActive 触发 Awake)、JsonUtility 的 Unity 序列化规则
+   Session/             # 逻辑状态哈希 (BattleStateHash) 与对局会话 (BattleSession)：逐帧确定性、哈希敏感性、零分配
++  Protocol/            # 网络协议编解码 (Protobuf 工具、战斗帧包、冗余窗口与 ack、帧同步时钟)
+   Shared/              # 测试共用：DevRoster (代码构造的开发角色包，注入注册表)
+   Hurt/ Stride/        # 历史逐帧打印用例 (人工核对，无断言)
+   run_all.sh
+diff --git a/Assets/Scripts/Managers/Network/GameMessages.cs b/Assets/Scripts/Managers/Network/GameMessages.cs
+index e772777..bc52ffd 100644
+--- a/Assets/Scripts/Managers/Network/GameMessages.cs
++++ b/Assets/Scripts/Managers/Network/GameMessages.cs
+@@ -17,6 +17,7 @@ public static RoomSnapshot Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.room_id = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.player_list_json = reader.ReadString();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -49,6 +50,7 @@ public static EnterRoomRsp Deserialize(byte[] data)
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.snapshot = RoomSnapshot.Deserialize(reader.ReadMessage());
+                 else if (fieldNumber == 3) obj.my_game_id = reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -77,6 +79,7 @@ public static PlayerReadyRsp Deserialize(byte[] data)
+             while (reader.ReadTag(out int fieldNumber, out int wireType))
+             {
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -93,6 +96,7 @@ public static GameStartNtf Deserialize(byte[] data)
+             while (reader.ReadTag(out int fieldNumber, out int wireType))
+             {
+                 if (fieldNumber == 1) obj.room_id = reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -129,6 +133,7 @@ public static RoomFrameUpdate Deserialize(byte[] data)
+                 {
+                     obj.frame = DeserializeRoomFrame(reader.ReadMessage());
+                 }
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -153,6 +158,7 @@ private static RoomFrame DeserializeRoomFrame(byte[] data)
+                     {
+                         if (mapField == 1) key = mapReader.ReadInt32();
+                         else if (mapField == 2) val = mapReader.ReadMessage();
++                        else mapReader.SkipField(mapWire);
+                     }
+ 
+                     if (val != null && val.Length >= 2)
+@@ -165,6 +171,7 @@ private static RoomFrame DeserializeRoomFrame(byte[] data)
+                         frame.InputFrames[(byte)key] = input;
+                     }
+                 }
++                else reader.SkipField(wireType);
+             }
+             return frame;
+         }
+@@ -203,6 +210,7 @@ public static GameOverRsp Deserialize(byte[] data)
+             while (reader.ReadTag(out int fieldNumber, out int wireType))
+             {
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -221,6 +229,7 @@ public static GameOverNtf Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.room_id = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.winner_uid = (uint)reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -255,6 +264,7 @@ public static EmojiNtf Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.game_id = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.emoji_id = reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -284,6 +294,7 @@ public static LineupMember Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.character_id = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.secret = reader.ReadString();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -320,6 +331,7 @@ public static PlayerLineup Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.game_id = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.members.Add(LineupMember.Deserialize(reader.ReadMessage()));
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -337,6 +349,7 @@ public static LineupNtf Deserialize(byte[] data)
+             while (reader.ReadTag(out int fieldNumber, out int wireType))
+             {
+                 if (fieldNumber == 1) obj.lineups.Add(PlayerLineup.Deserialize(reader.ReadMessage()));
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+diff --git a/Assets/Scripts/Managers/Network/LobbyMessages.cs b/Assets/Scripts/Managers/Network/LobbyMessages.cs
+index fd57ead..bbd7bad 100644
+--- a/Assets/Scripts/Managers/Network/LobbyMessages.cs
++++ b/Assets/Scripts/Managers/Network/LobbyMessages.cs
+@@ -26,6 +26,7 @@ public static PlayerInfo Deserialize(byte[] data)
+                 if (fieldNumber == 1) obj.uid = (uint)reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.nickname = reader.ReadString();
+                 else if (fieldNumber == 3) obj.data_json = reader.ReadString();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -52,6 +53,7 @@ public static LoginRsp Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.player = PlayerInfo.Deserialize(reader.ReadMessage());
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -80,6 +82,7 @@ public static CreateRoleRsp Deserialize(byte[] data)
+             while (reader.ReadTag(out int fieldNumber, out int wireType))
+             {
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -114,6 +117,7 @@ public static GetOnlineCountRsp Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.online_count = reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -140,6 +144,7 @@ public static GetPlayerDataRsp Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.player = PlayerInfo.Deserialize(reader.ReadMessage());
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -168,6 +173,7 @@ public static MatchGameRsp Deserialize(byte[] data)
+             while (reader.ReadTag(out int fieldNumber, out int wireType))
+             {
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -194,6 +200,7 @@ public static MatchStopRsp Deserialize(byte[] data)
+             {
+                 if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
+                 else if (fieldNumber == 2) obj.success = reader.ReadInt32() == 1;
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+@@ -216,6 +223,7 @@ public static MatchGameNtf Deserialize(byte[] data)
+                 else if (fieldNumber == 2) obj.room_id = reader.ReadString();
+                 else if (fieldNumber == 3) obj.position = reader.ReadInt32();
+                 else if (fieldNumber == 4) obj.room_snapshot_json = reader.ReadString();
++                else reader.SkipField(wireType);
+             }
+             return obj;
+         }
+diff --git a/Assets/Scripts/Managers/Network/ProtoUtil.cs b/Assets/Scripts/Managers/Network/ProtoUtil.cs
+index a753716..86e2508 100644
+--- a/Assets/Scripts/Managers/Network/ProtoUtil.cs
++++ b/Assets/Scripts/Managers/Network/ProtoUtil.cs
+@@ -5,7 +5,7 @@
+ namespace KiHan.Network
+ {
+     /// <summary>
+-    /// 轻量级 Protobuf 写入工具
++    /// 轻量级 Protobuf 写入工具 (proto3 编码：默认值字段由调用方决定是否省略)
+     /// </summary>
+     public class ProtoWriter
+     {
+@@ -16,12 +16,33 @@ public ProtoWriter()
+             _stream = new MemoryStream();
+         }
+ 
++        /// <summary>int32 / enum：负数按 proto3 规则符号扩展为 10 字节 varint</summary>
+         public void WriteVarint(int fieldNumber, int value)
+         {
+             WriteTag(fieldNumber, 0); // WireType = 0 (Varint)
+             WriteRawVarint((ulong)value);
+         }
+ 
++        /// <summary>uint32：按无符号写入 (不做符号扩展)</summary>
++        public void WriteUInt32(int fieldNumber, uint value)
++        {
++            WriteTag(fieldNumber, 0);
++            WriteRawVarint(value);
++        }
++
++        /// <summary>uint64</summary>
++        public void WriteUInt64(int fieldNumber, ulong value)
++        {
++            WriteTag(fieldNumber, 0);
++            WriteRawVarint(value);
++        }
++
++        public void WriteBool(int fieldNumber, bool value)
++        {
++            WriteTag(fieldNumber, 0);
++            WriteRawVarint(value ? 1UL : 0UL);
++        }
++
+         public void WriteString(int fieldNumber, string value)
+         {
+             if (string.IsNullOrEmpty(value)) return;
+@@ -39,6 +60,17 @@ public void WriteMessage(int fieldNumber, byte[] messageData)
+             _stream.Write(messageData, 0, messageData.Length);
+         }
+ 
++        /// <summary>
++        /// 写入长度前缀的子消息，内容为空也写出 (repeated 子消息中的空元素不能省略，否则元素个数会变)
++        /// </summary>
++        public void WriteMessageAlways(int fieldNumber, byte[] messageData)
++        {
++            WriteTag(fieldNumber, 2);
++            int length = messageData != null ? messageData.Length : 0;
++            WriteRawVarint((ulong)length);
++            if (length > 0) _stream.Write(messageData, 0, length);
++        }
++
+         private void WriteTag(int fieldNumber, int wireType)
+         {
+             int tag = (fieldNumber << 3) | wireType;
+@@ -62,7 +94,9 @@ public byte[] ToArray()
+     }
+ 
+     /// <summary>
+-    /// 轻量级 Protobuf 读取工具
++    /// 轻量级 Protobuf 读取工具。
++    /// 数据截断或格式错误时抛出 InvalidDataException (服务器收到的是不可信数据，由调用方捕获并按非法包处理)；
++    /// 不认识的字段用 SkipField 跳过 (协议新增字段时旧代码仍能解析)
+     /// </summary>
+     public class ProtoReader
+     {
+@@ -70,7 +104,7 @@ public class ProtoReader
+ 
+         public ProtoReader(byte[] data)
+         {
+-            _stream = new MemoryStream(data);
++            _stream = new MemoryStream(data ?? Array.Empty<byte>(), false);
+         }
+ 
+         public bool ReadTag(out int fieldNumber, out int wireType)
+@@ -85,6 +119,7 @@ public bool ReadTag(out int fieldNumber, out int wireType)
+             ulong tag = ReadRawVarint();
+             fieldNumber = (int)(tag >> 3);
+             wireType = (int)(tag & 0x07);
++            if (fieldNumber <= 0) throw new InvalidDataException($"[ProtoReader] 非法字段号 {fieldNumber}");
+             return true;
+         }
+ 
+@@ -93,22 +128,71 @@ public int ReadInt32()
+             return (int)ReadRawVarint();
+         }
+ 
++        public uint ReadUInt32()
++        {
++            return (uint)ReadRawVarint();
++        }
++
++        public ulong ReadUInt64()
++        {
++            return ReadRawVarint();
++        }
++
++        public bool ReadBool()
++        {
++            return ReadRawVarint() != 0;
++        }
++
+         public string ReadString()
+         {
+-            int length = (int)ReadRawVarint();
+-            byte[] bytes = new byte[length];
+-            _stream.Read(bytes, 0, length);
+-            return Encoding.UTF8.GetString(bytes);
++            return Encoding.UTF8.GetString(ReadMessage());
+         }
+ 
+         public byte[] ReadMessage()
+         {
+-            int length = (int)ReadRawVarint();
++            int length = ReadLength();
+             byte[] bytes = new byte[length];
+-            _stream.Read(bytes, 0, length);
++            if (length > 0 && _stream.Read(bytes, 0, length) != length) throw new InvalidDataException("[ProtoReader] 数据截断");
+             return bytes;
+         }
+ 
++        /// <summary>
++        /// 跳过当前字段的值 (ReadTag 之后调用)：varint / 64 位 / 长度前缀 / 32 位；不支持已废弃的 group
++        /// </summary>
++        public void SkipField(int wireType)
++        {
++            switch (wireType)
++            {
++                case 0:
++                    ReadRawVarint();
++                    break;
++                case 1:
++                    Skip(8);
++                    break;
++                case 2:
++                    Skip(ReadLength());
++                    break;
++                case 5:
++                    Skip(4);
++                    break;
++                default:
++                    throw new InvalidDataException($"[ProtoReader] 不支持的 wire type {wireType}");
++            }
++        }
++
++        private int ReadLength()
++        {
++            ulong length = ReadRawVarint();
++            if (length > (ulong)(_stream.Length - _stream.Position)) throw new InvalidDataException("[ProtoReader] 长度超出数据范围");
++            return (int)length;
++        }
++
++        private void Skip(int count)
++        {
++            if (count > _stream.Length - _stream.Position) throw new InvalidDataException("[ProtoReader] 数据截断");
++            _stream.Position += count;
++        }
++
+         private ulong ReadRawVarint()
+         {
+             ulong value = 0;
+@@ -116,7 +200,8 @@ private ulong ReadRawVarint()
+             while (true)
+             {
+                 int b = _stream.ReadByte();
+-                if (b == -1) break; // EOF
++                if (b == -1) throw new InvalidDataException("[ProtoReader] varint 截断");
++                if (shift >= 64) throw new InvalidDataException("[ProtoReader] varint 过长");
+                 value |= (ulong)(b & 0x7F) << shift;
+                 if ((b & 0x80) == 0) break;
+                 shift += 7;
+diff --git a/Tests/LogicTests/LogicSources.props b/Tests/LogicTests/LogicSources.props
+index 89034eb..ae6b8e1 100644
+--- a/Tests/LogicTests/LogicSources.props
++++ b/Tests/LogicTests/LogicSources.props
+@@ -18,5 +18,7 @@
+     <Compile Include="$(Scripts)Game/LogicCommon.cs;$(Scripts)Game/GameConfig.cs;$(Scripts)Game/MapLogic.cs" />
+     <Compile Include="$(Scripts)Anim/*.cs;$(Scripts)Managers/Network/Protocol.cs" />
+     <Compile Include="$(Scripts)Game/AI/*.cs;$(Scripts)Game/Training/*.cs" />
++    <!-- 共享网络协议 (纯 C#)：Unity 客户端、无头客户端、服务器共用 -->
++    <Compile Include="$(Scripts)Managers/Network/ProtoUtil.cs;$(Scripts)Managers/Network/GameMessages.cs;$(Scripts)Managers/Network/LobbyMessages.cs" />
+   </ItemGroup>
+ </Project>
+diff --git a/Tests/LogicTests/Protocol/Protocol.csproj b/Tests/LogicTests/Protocol/Protocol.csproj
+new file mode 100644
+index 0000000..cf9641d
+--- /dev/null
++++ b/Tests/LogicTests/Protocol/Protocol.csproj
+@@ -0,0 +1,7 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <Import Project="../LogicSources.props" />
++  <PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
++  <ItemGroup>
++    <Compile Include="ProtocolTest.cs" />
++  </ItemGroup>
++</Project>
+diff --git a/Tests/LogicTests/Protocol/ProtocolTest.cs b/Tests/LogicTests/Protocol/ProtocolTest.cs
+new file mode 100644
+index 0000000..a3a2cac
+--- /dev/null
++++ b/Tests/LogicTests/Protocol/ProtocolTest.cs
+@@ -0,0 +1,97 @@
++using System;
++using System.IO;
++using System.Linq;
++using KiHan.Network;
++
++/// <summary>
++/// 网络协议编解码：Protobuf 工具 (编码与基线逐字节一致、未知字段跳过、截断报错、uint32 / uint64)
++/// </summary>
++static class Program
++{
++    static int _fail;
++
++    static void Check(bool ok, string msg)
++    {
++        Console.WriteLine($"  [{(ok ? "OK" : "FAIL")}] {msg}");
++        if (!ok) _fail++;
++    }
++
++    static string Hex(byte[] b) => string.Join(" ", b.Select(x => x.ToString("x2")));
++
++    static bool Throws<T>(Action a) where T : Exception
++    {
++        try { a(); return false; }
++        catch (T) { return true; }
++    }
++
++    static int Main()
++    {
++        Console.WriteLine("== 1. ProtoWriter：现有消息的编码与基线逐字节一致 ==");
++        {
++            // 期望字节按 proto3 规则手算 (与基线 ProtoUtil 输出相同)
++            byte[] enter = new EnterRoomReq { room_id = 300 }.Serialize();
++            Check(Hex(enter) == "08 ac 02", $"EnterRoomReq{{room_id=300}} = {Hex(enter)}");
++            byte[] over = new GameOverReq { room_id = 1, winner_uid = 0, p1_hp = -1, p2_hp = 150, winner_game_id = 2 }.Serialize();
++            Check(Hex(over) == "08 01 18 ff ff ff ff ff ff ff ff ff 01 20 96 01 28 02",
++                $"GameOverReq (负数 int32 符号扩展为 10 字节) = {Hex(over)}");
++            byte[] emoji = new EmojiReq { room_id = 0, emoji_id = 0 }.Serialize();
++            Check(Hex(emoji) == "10 00", $"EmojiReq (emoji_id 0 仍写出) = {Hex(emoji)}");
++        }
++
++        Console.WriteLine("== 2. ProtoReader：未知字段 (各 wire type) 跳过，已知字段不受影响 ==");
++        {
++            var w = new ProtoWriter();
++            w.WriteVarint(9, 12345);                       // 未知 varint
++            w.WriteVarint(1, -3005);                       // err_code
++            w.WriteString(7, "future-field");              // 未知长度前缀
++            w.WriteMessage(2, new byte[] { 0x08, 0x05, 0x12, 0x02, 0x7b, 0x7d, 0x18, 0x01 }); // snapshot (内含未知字段 3)
++            byte[] raw = w.ToArray().Concat(new byte[] { (4 << 3) | 5, 1, 2, 3, 4, (6 << 3) | 1, 1, 2, 3, 4, 5, 6, 7, 8 }).ToArray(); // 未知 32 / 64 位
++            raw = raw.Concat(new byte[] { 0x18, 0x02 }).ToArray(); // my_game_id = 2
++            EnterRoomRsp rsp = EnterRoomRsp.Deserialize(raw);
++            Check(rsp.err_code == -3005 && rsp.my_game_id == 2 && rsp.snapshot != null && rsp.snapshot.room_id == 5 && rsp.snapshot.player_list_json == "{}",
++                $"EnterRoomRsp: err={rsp.err_code} game_id={rsp.my_game_id} room={rsp.snapshot?.room_id} json={rsp.snapshot?.player_list_json}");
++
++            var n = new ProtoWriter();
++            n.WriteVarint(1, 7);
++            n.WriteVarint(2, 1001);
++            n.WriteVarint(3, 2);     // 新增字段 (旧代码不认识)
++            n.WriteVarint(4, 1);
++            GameOverNtf ntf = GameOverNtf.Deserialize(n.ToArray());
++            Check(ntf.room_id == 7 && ntf.winner_uid == 1001, $"GameOverNtf 带新增字段 3 / 4 时旧字段仍正确: room={ntf.room_id} winner_uid={ntf.winner_uid}");
++        }
++
++        Console.WriteLine("== 3. ProtoReader：截断 / 越界 / 非法数据抛 InvalidDataException ==");
++        {
++            Check(Throws<InvalidDataException>(() => EnterRoomRsp.Deserialize(new byte[] { 0x08 })), "varint 截断");
++            Check(Throws<InvalidDataException>(() => EnterRoomRsp.Deserialize(new byte[] { 0x12, 0x05, 0x08 })), "长度前缀超出数据");
++            Check(Throws<InvalidDataException>(() => EnterRoomRsp.Deserialize(new byte[] { 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01 })), "varint 超过 10 字节");
++            Check(Throws<InvalidDataException>(() => EnterRoomRsp.Deserialize(new byte[] { 0x4b })), "不支持的 wire type (group)");
++            Check(Throws<InvalidDataException>(() => EnterRoomRsp.Deserialize(new byte[] { 0x00, 0x00 })), "字段号 0");
++            Check(EnterRoomRsp.Deserialize(Array.Empty<byte>()).err_code == 0 && GameStartNtf.Deserialize(null).room_id == 0, "空 payload 解析为默认值");
++        }
++
++        Console.WriteLine("== 4. uint32 / uint64 / bool 读写 ==");
++        {
++            var w = new ProtoWriter();
++            w.WriteUInt32(1, 0xFFFFFFFFu);
++            w.WriteUInt64(2, 0xFEDCBA9876543210UL);
++            w.WriteBool(3, true);
++            w.WriteVarint(4, -1);
++            var r = new ProtoReader(w.ToArray());
++            uint u32 = 0; ulong u64 = 0; bool b = false; uint asU32 = 0;
++            while (r.ReadTag(out int f, out int wt))
++            {
++                if (f == 1) u32 = r.ReadUInt32();
++                else if (f == 2) u64 = r.ReadUInt64();
++                else if (f == 3) b = r.ReadBool();
++                else if (f == 4) asU32 = r.ReadUInt32();
++                else r.SkipField(wt);
++            }
++            Check(u32 == 0xFFFFFFFFu && u64 == 0xFEDCBA9876543210UL && b && asU32 == 0xFFFFFFFFu, $"u32={u32:x} u64={u64:x} bool={b} int32(-1) 按 uint32 读={asU32:x}");
++            Check(Hex(w.ToArray()).StartsWith("08 ff ff ff ff 0f"), "uint32 不做符号扩展 (5 字节)");
++        }
++
++        Console.WriteLine(_fail == 0 ? "全部通过" : $"失败 {_fail} 项");
++        return _fail == 0 ? 0 : 1;
++    }
++}
+diff --git a/Tests/LogicTests/run_all.ps1 b/Tests/LogicTests/run_all.ps1
+index d932f6d..a375313 100644
+--- a/Tests/LogicTests/run_all.ps1
++++ b/Tests/LogicTests/run_all.ps1
+@@ -2,7 +2,7 @@
+ .SYNOPSIS
+     KiHan 逻辑层全量测试运行脚本 (PowerShell 版)
+ .DESCRIPTION
+-    编译检查 netstandard2.1 并依次执行各测试工程 (Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless, Session)。
++    编译检查 netstandard2.1 并依次执行各测试工程 (Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless, Session, Protocol)。
+     适用于 Windows PowerShell / PowerShell Core，不需要 Unity。
+ .PARAMETER Project
+     可选。指定仅运行单个工程，例如: -Project Combat
+@@ -33,7 +33,7 @@ if (-not $dotnetCmd) {
+ }
+ 
+ $fail = 0
+-$targets = @("Combat", "Skill", "Jump", "HitGC", "Hurt", "Stride", "Match", "Headless", "Session")
++$targets = @("Combat", "Skill", "Jump", "HitGC", "Hurt", "Stride", "Match", "Headless", "Session", "Protocol")
+ if ($Project) {
+     if ($targets -contains $Project -or $Project -eq "Compile") {
+         if ($Project -eq "Compile") {
+@@ -42,7 +42,7 @@ if ($Project) {
+             $targets = @($Project)
+         }
+     } else {
+-        Write-Host "[ERROR] 未知工程: $Project。可选值: Compile, Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless, Session" -ForegroundColor Red
++        Write-Host "[ERROR] 未知工程: $Project。可选值: Compile, Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless, Session, Protocol" -ForegroundColor Red
+         exit 1
+     }
+ }
+diff --git a/Tests/LogicTests/run_all.sh b/Tests/LogicTests/run_all.sh
+index 7ef6962..ef57817 100755
+--- a/Tests/LogicTests/run_all.sh
++++ b/Tests/LogicTests/run_all.sh
+@@ -10,7 +10,7 @@ out=$(dotnet build Compile/Compile.csproj -nologo -v q 2>&1); code=$?
+ echo "$out" | grep -E " error | warning |Warning\(s\)|Error\(s\)" || true
+ [ $code -ne 0 ] && { echo "  [FAIL] 编译失败"; fail=1; }
+ 
+-for t in Combat Skill Jump HitGC Hurt Stride Match Headless Session; do
++for t in Combat Skill Jump HitGC Hurt Stride Match Headless Session Protocol; do
+   echo "## $t"
+   out=$(dotnet run --project "$t/$t.csproj" -nologo -v q 2>&1); code=$?
+   echo "$out" | grep -E "\[FAIL\]|全部通过|失败 [0-9]+ 项|same=|托管分配|Exception" || true
+-- 
+2.43.0
+

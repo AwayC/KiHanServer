@@ -1,0 +1,43 @@
+{
+  "data": [
+    {
+      "id": "idle",
+      "animKey": "Idle",
+      "catalog": "Base",
+      "keepPlayingAnim": true,
+      "autoNextActionId": "idle",
+      "beCancelledTag": [
+        { "frameRange": { "x": 0, "y": 999 }, "cancelTag": ["move"], "priority": 0 }
+      ],
+      "inputAcceptance": [
+        { "range": { "x": 0, "y": 999 }, "rateX": "0", "rateY": "0", "turn": true }
+      ]
+    },
+    {
+      "id": "move",
+      "animKey": "Run",
+      "catalog": "Base",
+      "keepPlayingAnim": true,
+      "autoTerminate": true,
+      "autoNextActionId": "idle",
+      "cancelTag": [
+        { "tag": "move", "startFormFrame": 0, "priority": 0 }
+      ],
+      "beCancelledTag": [
+        { "frameRange": { "x": 0, "y": 999 }, "cancelTag": ["move"], "priority": 0 }
+      ],
+      "commands": [
+        { "hold": ["Move"] }
+      ],
+      "inputAcceptance": [
+        { "range": { "x": 0, "y": 999 }, "rateX": "1", "rateY": "1", "turn": true }
+      ]
+    },
+    { "id": "hurt",       "animKey": "Hurt_1",     "catalog": "Hurt" },
+    { "id": "grabbed",    "animKey": "Hurt_2",     "catalog": "Hurt" },
+    { "id": "float",      "animKey": "Hurt_float", "catalog": "Hurt", "airHitStep": 1 },
+    { "id": "fall",       "animKey": "Hurt_fall",  "catalog": "Hurt" },
+    { "id": "lie",        "animKey": "Hurt_land",  "catalog": "Hurt" },
+    { "id": "standup",    "animKey": "Land",       "catalog": "Hurt" }
+  ]
+}

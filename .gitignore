@@ -1,8 +1,11 @@
 bin/
-*.sln
+obj/
 GEMINI.md
 portol.md
-
 .DS_Store
 
-obj/
+# 运行时产物
+/run/
+replays/
+*.khrp
+!ClientMirror/**/*.khrp

@@ -1,0 +1,1014 @@
+From eec6a7ef80a209c679c47eda54206a90ddd56a36 Mon Sep 17 00:00:00 2001
+From: Jwz-git <2653667536@qq.com>
+Date: Wed, 9 Dec 2026 13:04:42 +0000
+Subject: [PATCH] =?UTF-8?q?mirror:=20M-001=20Unity=20=E6=9B=BF=E8=BA=AB?=
+ =?UTF-8?q?=E8=A1=A5=E5=85=A8=EF=BC=9A=E7=BB=84=E4=BB=B6=E7=94=9F=E5=91=BD?=
+ =?UTF-8?q?=E5=91=A8=E6=9C=9F=E4=B8=8E=20JsonUtility=20(P4)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .agents/testing.md                        |   5 +
+ Tests/LogicTests/Headless/Headless.csproj |   5 +
+ Tests/LogicTests/Headless/HeadlessTest.cs | 174 +++++++
+ Tests/LogicTests/Stubs/AssetStubs.cs      |  18 +
+ Tests/LogicTests/Stubs/JsonUtilityStub.cs | 549 ++++++++++++++++++++++
+ Tests/LogicTests/Stubs/UnityStubs.cs      | 125 ++++-
+ Tests/LogicTests/run_all.ps1              |   6 +-
+ Tests/LogicTests/run_all.sh               |   2 +-
+ 8 files changed, 868 insertions(+), 16 deletions(-)
+ create mode 100644 ClientMirror/Tests/LogicTests/Headless/Headless.csproj
+ create mode 100644 ClientMirror/Tests/LogicTests/Headless/HeadlessTest.cs
+ create mode 100644 ClientMirror/Tests/LogicTests/Stubs/AssetStubs.cs
+ create mode 100644 ClientMirror/Tests/LogicTests/Stubs/JsonUtilityStub.cs
+
+diff --git a/.agents/testing.md b/.agents/testing.md
+index dddf21d..3a1ec82 100644
+--- a/.agents/testing.md
++++ b/.agents/testing.md
+@@ -45,6 +45,7 @@ Tests/LogicTests/
+   Jump/                # 跳跃/滞空逐帧轨迹 + 确定性哈希
+   HitGC/               # 连续命中 1000 帧的托管分配
+   Match/               # 3v3 车轮战对局 (BattleMatch)：阶段时长、KO / 时间耗尽 / 平局、换人请求、整场结果与完胜
++  Headless/            # Unity 替身语义：组件生命周期 (AddComponent / SetActive 触发 Awake)、JsonUtility 的 Unity 序列化规则
+   Hurt/ Stride/        # 历史逐帧打印用例 (人工核对，无断言)
+   run_all.sh
+ ```
+@@ -81,6 +82,10 @@ Tests/LogicTests/
+    - 教训：曾有 `Mathf.Max` 替身直接返回第一个参数，掩盖了帧时长计算的问题。
+ 3. 逻辑层新用到 Unity API 导致编译失败时，在替身中按真实语义补充。
+ 4. `Stubs/ButtonMask.cs` 是 `Assets/Scripts/Managers/InputManager.cs` 中 `ButtonMask` 的副本，修改原枚举时必须同步。
++5. 替身同时服务于服务端的无头客户端与校验器 (它们用同一份逻辑代码重放确认帧)，因此以下行为按 Unity 语义实现，并由 `Headless/` 用例覆盖：
++   - 组件生命周期：新建 `GameObject` 默认激活；`AddComponent` 在已激活时立即 `Awake`，失活时添加的组件在首次 `SetActive(true)` 时按添加顺序 `Awake` (各一次)；`Destroy` 为空操作。
++   - `JsonUtility` (`Stubs/JsonUtilityStub.cs`)：字段选择、类型支持与 Unity 序列化规则一致；缺失或类型不符的字段保持构造后的值，读取后 null 的 `string` / 数组 / `List` / `[Serializable]` class 规范化为 `""` / 空 / 默认对象 (testing.md 四.3 的"未配置的 class 实例化为默认对象")；JSON 不合法 (含注释、尾逗号) 抛出 `ArgumentException`。与 Unity 的一致性由数据包中的解析校验转储复核 (`LogicDataPack`)。
++   - `KiHan.Asset.AssetManager` (`Stubs/AssetStubs.cs`)：无头环境没有资源系统，`Load` 恒为 null；注册表由数据包加载器注入。
+ 
+ ### 6. 扩展
+ 
+diff --git a/Tests/LogicTests/Headless/Headless.csproj b/Tests/LogicTests/Headless/Headless.csproj
+new file mode 100644
+index 0000000..0b81817
+--- /dev/null
++++ b/Tests/LogicTests/Headless/Headless.csproj
+@@ -0,0 +1,5 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <Import Project="../LogicSources.props" />
++  <PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
++  <ItemGroup><Compile Include="HeadlessTest.cs" /></ItemGroup>
++</Project>
+diff --git a/Tests/LogicTests/Headless/HeadlessTest.cs b/Tests/LogicTests/Headless/HeadlessTest.cs
+new file mode 100644
+index 0000000..4829da3
+--- /dev/null
++++ b/Tests/LogicTests/Headless/HeadlessTest.cs
+@@ -0,0 +1,174 @@
++using System;
++using System.Collections.Generic;
++using KiHan.Logic;
++using TrueSync;
++using UnityEngine;
++
++/// <summary>
++/// Unity 替身语义 (无头客户端 / 服务器校验器依赖)：组件生命周期 (AddComponent / SetActive 触发 Awake)、JsonUtility 的 Unity 序列化规则
++/// </summary>
++static class Program
++{
++    static int _fail;
++
++    static void Check(bool ok, string msg)
++    {
++        Console.WriteLine($"  [{(ok ? "OK" : "FAIL")}] {msg}");
++        if (!ok) _fail++;
++    }
++
++    // 仓库根目录 (按本源文件位置推算，与运行目录无关)
++    static string RepoRoot([System.Runtime.CompilerServices.CallerFilePath] string file = "") =>
++        System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(file), "../../.."));
++
++    class Probe : MonoBehaviour
++    {
++        public static readonly List<string> Calls = new List<string>();
++        public string Tag;
++        private void Awake() => Calls.Add("Awake:" + Tag);
++        private void OnEnable() => Calls.Add("OnEnable:" + Tag);
++    }
++
++    class ProbeA : Probe { public ProbeA() { Tag = "A"; } }
++    class ProbeB : Probe { public ProbeB() { Tag = "B"; } }
++
++    enum Mode { Zero, One, Two }
++
++    [Serializable] class Inner { public int a = 7; public string s; public int[] arr; }
++    class NotSerializable { public int x = 1; }
++    [Serializable] struct Point { public int x; public int y; }
++
++    [Serializable]
++    class Base { public int baseField = 1; }
++
++    [Serializable]
++    class Sample : Base
++    {
++        public string str;
++        public string withInit = "init";
++        public int num = 5;
++        public float f;
++        public bool flag;
++        public Mode mode;
++        public Inner inner;
++        public Inner[] inners;
++        public List<string> names;
++        public Point point;
++        public Point[] points;
++        public NotSerializable notSerializable;
++        public Vector2Int v2i;
++        [SerializeField] private int _hidden = 3;
++        private int _plainPrivate = 4;
++        public readonly int readOnly = 9;
++        [NonSerialized] public int skipped = 11;
++        public static int StaticField = 12;
++        public Dictionary<string, int> dict;
++        public int Hidden => _hidden;
++        public int PlainPrivate => _plainPrivate;
++    }
++
++    static int Main()
++    {
++        Console.WriteLine("== 1. 组件生命周期：失活时添加的组件在激活时按添加顺序 Awake，每个组件只 Awake 一次 ==");
++        {
++            Probe.Calls.Clear();
++            var go = new GameObject("probe");
++            Check(go.activeSelf, $"新建 GameObject 默认激活 (activeSelf={go.activeSelf})");
++            go.SetActive(false);
++            var a = go.AddComponent<ProbeA>();
++            var b = go.AddComponent<ProbeB>();
++            Check(Probe.Calls.Count == 0, $"失活时添加不调用 Awake (调用 {Probe.Calls.Count} 次)");
++            go.SetActive(true);
++            Check(string.Join(",", Probe.Calls) == "Awake:A,OnEnable:A,Awake:B,OnEnable:B", $"激活时依次 Awake/OnEnable: {string.Join(",", Probe.Calls)}");
++            go.SetActive(false);
++            go.SetActive(true);
++            Check(Probe.Calls.FindAll(c => c.StartsWith("Awake")).Count == 2, $"再次激活不重复 Awake (Awake 共 {Probe.Calls.FindAll(c => c.StartsWith("Awake")).Count} 次，预期 2)");
++            Check(a.gameObject == go && b.transform == go.transform && go.GetComponent<ProbeB>() == b, "组件的 gameObject / transform 与 GetComponent 指向所属 GameObject");
++            Probe.Calls.Clear();
++            go.AddComponent<ProbeA>();
++            Check(Probe.Calls.Count == 2 && Probe.Calls[0] == "Awake:A", $"已激活时 AddComponent 立即 Awake ({string.Join(",", Probe.Calls)})");
++            Check(ScriptableObject.CreateInstance<ScriptableObject>() != null, "ScriptableObject.CreateInstance 返回实例");
++        }
++
++        Console.WriteLine("== 2. CharacterFactory 的装配方式：失活组装 → 激活时 CharacterObj.Awake 同步输入组件到动作控制器 ==");
++        {
++            var go = new GameObject("Character_1");
++            go.SetActive(false);
++            var anim = go.AddComponent<FrameAnimator>();
++            var action = go.AddComponent<ActionController>();
++            action.anim = anim;
++            var character = go.AddComponent<CharacterObj>();
++            character.action = action;
++            var input = go.AddComponent<InputToCommand>();
++            // 绕开 input 属性 setter，只验证 Awake 的同步 (Unity 中由序列化字段 + Awake 完成)
++            typeof(CharacterObj).GetField("_input", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(character, input);
++            Check(action.command == null, "激活前动作控制器还没有拿到输入组件");
++            go.SetActive(true);
++            Check(action.command == input && action.Owner == character, $"激活后 Awake 同步: command={(action.command == input)} owner={(action.Owner == character)}");
++        }
++
++        Console.WriteLine("== 3. JsonUtility：字段选择、缺省值与 null 规范化 ==");
++        {
++            const string json = "{\"baseField\":2,\"num\":8,\"f\":1.5,\"flag\":true,\"mode\":2,\"withInit\":123," +
++                                "\"inners\":[{\"a\":1},null,{\"s\":\"x\"}],\"points\":[{\"x\":1,\"y\":2}],\"point\":{\"y\":5}," +
++                                "\"notSerializable\":{\"x\":5},\"v2i\":{\"x\":3,\"y\":4},\"_hidden\":30,\"_plainPrivate\":40,\"readOnly\":90," +
++                                "\"skipped\":110,\"StaticField\":120,\"dict\":{\"a\":1},\"unknown\":[1,2,{\"z\":null}]}";
++            var s = JsonUtility.FromJson<Sample>(json);
++            Check(s.baseField == 2 && s.num == 8 && s.f == 1.5f && s.flag && s.mode == Mode.Two, $"基类字段与基元/枚举 (base={s.baseField} num={s.num} f={s.f} flag={s.flag} mode={s.mode})");
++            Check(s.str == "", $"缺失的 string 规范化为 \"\" (str={(s.str == null ? "null" : "\"" + s.str + "\"")})");
++            Check(s.withInit == "init", $"类型不符 (数字写进 string) 时保持初始值 (withInit={s.withInit})");
++            Check(s.inner != null && s.inner.a == 7 && s.inner.s == "" && s.inner.arr != null && s.inner.arr.Length == 0,
++                $"缺失的 [Serializable] class 实例化为默认对象 (inner.a={s.inner?.a}，预期字段初始值 7)");
++            Check(s.inners.Length == 3 && s.inners[0].a == 1 && s.inners[1] != null && s.inners[1].a == 7 && s.inners[2].s == "x" && s.inners[2].a == 7,
++                $"class 数组：null 元素为默认对象 (长度 {s.inners.Length}，[1].a={s.inners[1]?.a})");
++            Check(s.names != null && s.names.Count == 0, "缺失的 List 为空 List");
++            Check(s.point.x == 0 && s.point.y == 5 && s.points.Length == 1 && s.points[0].y == 2, $"[Serializable] struct 与 struct 数组 (point=({s.point.x},{s.point.y}))");
++            Check(s.notSerializable == null, "没有 [Serializable] 的 class 字段不参与序列化 (保持 null)");
++            Check(s.v2i.x == 3 && s.v2i.y == 4, $"Unity 内置结构 Vector2Int ({s.v2i.x},{s.v2i.y})");
++            Check(s.Hidden == 30 && s.PlainPrivate == 4, $"[SerializeField] 私有字段读取，普通私有字段忽略 (hidden={s.Hidden} private={s.PlainPrivate})");
++            Check(s.readOnly == 9 && s.skipped == 11 && Sample.StaticField == 12 && s.dict == null, "readonly / [NonSerialized] / static / Dictionary 字段不参与");
++
++            string round = JsonUtility.ToJson(s);
++            string again = JsonUtility.ToJson(JsonUtility.FromJson<Sample>(round));
++            Check(round == again, "ToJson → FromJson → ToJson 稳定");
++            Check(round.StartsWith("{\"baseField\":2,\"str\":\"\",\"withInit\":\"init\",\"num\":8"), $"输出按基类在前、声明顺序: {round.Substring(0, Math.Min(60, round.Length))}");
++            Check(round.Contains("\"inner\":{\"a\":7,\"s\":\"\",\"arr\":[]}") && round.Contains("\"names\":[]") && !round.Contains("notSerializable") && round.Contains("\"_hidden\":30"),
++                "null 字段输出为 \"\" / [] / 默认对象，不可序列化字段不输出");
++
++            bool threw(string text)
++            {
++                try { JsonUtility.FromJson<Sample>(text); return false; }
++                catch (ArgumentException) { return true; }
++            }
++            Check(threw("{\"num\":1,}") && threw("// c\n{\"num\":1}") && threw("{\"num\":1} x") && threw("[1]"), "尾逗号 / 注释 / 尾随内容 / 顶层非对象抛出 ArgumentException");
++            Check(JsonUtility.FromJson<Sample>("") == null, "空字符串返回 null");
++        }
++
++        Console.WriteLine("== 4. 用 JsonUtility 加载 action_template.json (与游戏中 CharacterFactory 相同的解析路径) ==");
++        {
++            string text = System.IO.File.ReadAllText(System.IO.Path.Combine(RepoRoot(), "action_template.json"));
++            var container = JsonUtility.FromJson<ActionDataContainer>(text);
++            var acts = new List<ActionInfo>();
++            foreach (ActionData d in container.data) acts.Add(d.ToRuntime());
++            Check(acts.Count == 8 && HurtActionIds.FindMissing(acts).Count == 0, $"加载 {acts.Count} 个动作 (预期 8)，通用受击动作齐全");
++            ActionData idle = Array.Find(container.data, d => d.id == "idle");
++            Check(idle != null && idle.onLand != null && idle.onLand.changeType == 0 && idle.onLand.param == "",
++                "未配置的 onLand (class) 实例化为默认对象 changeType=0 (Keep)，与 testing.md 四.3 的 Unity 行为一致");
++            var ac = new ActionController { anim = new FrameAnimator() };
++            int errors = Debug.ErrorCount;
++            foreach (ActionInfo act in acts) ac.anim.RegisterAnim(act.animKey, Anim(6));
++            ac.SetAllActions(acts, "idle");
++            Check(Debug.ErrorCount == errors, $"SetAllActions 无报错 ({Debug.LastError})");
++        }
++
++        Console.WriteLine(_fail == 0 ? "全部通过" : $"失败 {_fail} 项");
++        return _fail == 0 ? 0 : 1;
++    }
++
++    static AnimationFrameData Anim(int frames)
++    {
++        var a = new AnimationFrameData();
++        for (int i = 0; i < frames; i++) a.Steps.Add(new AnimationFrameData.AnimStep { FrameIndex = 0, Duration = 1 });
++        return a;
++    }
++}
+diff --git a/Tests/LogicTests/Stubs/AssetStubs.cs b/Tests/LogicTests/Stubs/AssetStubs.cs
+new file mode 100644
+index 0000000..7587fee
+--- /dev/null
++++ b/Tests/LogicTests/Stubs/AssetStubs.cs
+@@ -0,0 +1,18 @@
++// 资源系统替身 (无头环境没有 AssetManager / AB 包)：注册表等常驻配置的 Load 恒返回 null。
++// 无头客户端与服务器由 LogicDataPack 加载器构造配置对象并注入注册表 (CharacterRegistry.SetInstance 等)，不经过这里；
++// 逻辑层若在注入前访问注册表，会得到 null 并打印与游戏中"找不到资源"相同的错误。
++namespace KiHan.Asset
++{
++    public sealed class AssetManager
++    {
++        public static AssetManager Instance { get; } = new AssetManager();
++
++        public T Load<T>(string address) where T : UnityEngine.Object => null;
++
++        public bool TryLoad<T>(string address, out T asset) where T : UnityEngine.Object
++        {
++            asset = null;
++            return false;
++        }
++    }
++}
+diff --git a/Tests/LogicTests/Stubs/JsonUtilityStub.cs b/Tests/LogicTests/Stubs/JsonUtilityStub.cs
+new file mode 100644
+index 0000000..090cd75
+--- /dev/null
++++ b/Tests/LogicTests/Stubs/JsonUtilityStub.cs
+@@ -0,0 +1,549 @@
++// JsonUtility 替身：按 Unity 序列化规则解析 / 生成 JSON (逻辑层加载角色配置依赖其结果，必须与 Unity 语义一致)
++//
++// 序列化字段 (与 Unity 相同)：实例字段，public 或带 [SerializeField]，不是 static / const / readonly，没有 [NonSerialized]；
++//   基类字段在前，按声明顺序；字段类型须是 Unity 可序列化的类型：基元、string、枚举 (按整数)、Unity 内置结构 (Vector2 / Vector2Int / Vector3 / Color …)、
++//   带 [Serializable] 的自定义 class / struct、上述类型的一维数组与 List<T>；UnityEngine.Object 引用在无头环境恒为 null。其他类型的字段被忽略。
++// FromJson：先调用构造函数 (字段初始值生效)，再按字段名 (区分大小写) 读取 JSON；JSON 中缺失或类型不符的字段保持构造后的值。
++//   Unity 序列化不支持 null：读取完成后，string 为 null 的变为 ""，数组 / List 为 null 的变为空，自定义 class 为 null 的实例化为默认对象
++//   (逐层处理，嵌套深度上限 10，与 Unity 的序列化深度限制一致)。顶层必须是 JSON 对象；JSON 不合法时抛出 ArgumentException。
++// ToJson：按序列化字段顺序输出紧凑 JSON (prettyPrint 时缩进 4 空格)，null 按上面的规则输出为 "" / [] / 默认对象。
++// 以上规则在 Unity 中的复核方式见 LogicDataPack 的解析校验转储 (P2)。
++using System;
++using System.Collections;
++using System.Collections.Generic;
++using System.Globalization;
++using System.Reflection;
++using System.Text;
++
++namespace UnityEngine
++{
++    public static class JsonUtility
++    {
++        /// <summary>自定义 class 的嵌套深度上限 (超过后不再实例化 / 读取更深的 class 字段)</summary>
++        public const int MaxDepth = 10;
++
++        public static T FromJson<T>(string json) => (T)FromJson(json, typeof(T));
++
++        public static object FromJson(string json, Type type)
++        {
++            if (type == null) throw new ArgumentNullException(nameof(type));
++            if (string.IsNullOrEmpty(json)) return type.IsValueType ? Activator.CreateInstance(type) : null;
++            object root = JsonText.Parse(json);
++            if (!(root is Dictionary<string, object> obj)) throw new ArgumentException("JSON must represent an object type.");
++            object instance = SerializedTypes.Create(type);
++            instance = SerializedTypes.Populate(instance, type, obj, 0);
++            return instance;
++        }
++
++        public static void FromJsonOverwrite(string json, object objectToOverwrite)
++        {
++            if (objectToOverwrite == null) throw new ArgumentNullException(nameof(objectToOverwrite));
++            if (string.IsNullOrEmpty(json)) return;
++            object root = JsonText.Parse(json);
++            if (!(root is Dictionary<string, object> obj)) throw new ArgumentException("JSON must represent an object type.");
++            if (objectToOverwrite.GetType().IsValueType) throw new ArgumentException("Cannot overwrite a value type.");
++            SerializedTypes.Populate(objectToOverwrite, objectToOverwrite.GetType(), obj, 0);
++        }
++
++        public static string ToJson(object obj) => ToJson(obj, false);
++
++        public static string ToJson(object obj, bool prettyPrint)
++        {
++            if (obj == null) return string.Empty;
++            var sb = new StringBuilder(256);
++            JsonText.WriteObject(sb, obj, obj.GetType(), prettyPrint, 0);
++            return sb.ToString();
++        }
++    }
++
++    /// <summary>
++    /// Unity 序列化规则：哪些字段参与序列化、字段类型如何读取、null 如何规范化
++    /// </summary>
++    internal static class SerializedTypes
++    {
++        private static readonly Dictionary<Type, FieldInfo[]> FieldCache = new Dictionary<Type, FieldInfo[]>();
++
++        /// <summary>[NonSerialized] 的元数据标志 FieldAttributes.NotSerialized (0x0080；直接用枚举在 .NET 8 下有过时警告)</summary>
++        private const int NotSerializedFlag = 0x0080;
++
++        public static object Create(Type type)
++        {
++            if (type == typeof(string)) return string.Empty;
++            if (type.IsArray) return Array.CreateInstance(type.GetElementType(), 0);
++            return Activator.CreateInstance(type, true);
++        }
++
++        /// <summary>参与序列化的字段 (基类在前，声明顺序)</summary>
++        public static FieldInfo[] Fields(Type type)
++        {
++            lock (FieldCache)
++            {
++                if (FieldCache.TryGetValue(type, out FieldInfo[] cached)) return cached;
++                var chain = new List<Type>();
++                for (Type t = type; t != null && t != typeof(object) && t != typeof(ValueType); t = t.BaseType) chain.Insert(0, t);
++                var result = new List<FieldInfo>();
++                foreach (Type t in chain)
++                {
++                    foreach (FieldInfo f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
++                    {
++                        if (f.IsInitOnly || f.IsLiteral || ((int)f.Attributes & NotSerializedFlag) != 0) continue;
++                        if (!f.IsPublic && f.GetCustomAttribute<SerializeField>() == null) continue;
++                        if (Classify(f.FieldType) == Kind.Unsupported) continue;
++                        result.Add(f);
++                    }
++                }
++                cached = result.ToArray();
++                FieldCache[type] = cached;
++                return cached;
++            }
++        }
++
++        public enum Kind { Unsupported, String, Bool, Integer, Float, Enum, UnityObject, Composite, Array, List }
++
++        public static Kind Classify(Type t)
++        {
++            if (t == typeof(string)) return Kind.String;
++            if (t == typeof(bool)) return Kind.Bool;
++            if (t == typeof(int) || t == typeof(uint) || t == typeof(long) || t == typeof(ulong) || t == typeof(short) || t == typeof(ushort) ||
++                t == typeof(byte) || t == typeof(sbyte) || t == typeof(char)) return Kind.Integer;
++            if (t == typeof(float) || t == typeof(double)) return Kind.Float;
++            if (t.IsEnum) return Kind.Enum;
++            if (typeof(Object).IsAssignableFrom(t)) return Kind.UnityObject;
++            if (t.IsArray)
++            {
++                if (t.GetArrayRank() != 1) return Kind.Unsupported;
++                Type e = t.GetElementType();
++                return IsElementSupported(e) ? Kind.Array : Kind.Unsupported;
++            }
++            if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>))
++            {
++                return IsElementSupported(t.GetGenericArguments()[0]) ? Kind.List : Kind.Unsupported;
++            }
++            if (IsComposite(t)) return Kind.Composite;
++            return Kind.Unsupported;
++        }
++
++        /// <summary>数组 / List 的元素不能再是数组或 List (Unity 不支持嵌套集合)</summary>
++        private static bool IsElementSupported(Type e)
++        {
++            Kind k = Classify(e);
++            return k != Kind.Unsupported && k != Kind.Array && k != Kind.List;
++        }
++
++        /// <summary>带 [Serializable] 的自定义 class / struct，或 UnityEngine 命名空间的内置结构 (Vector2 等)</summary>
++        private static bool IsComposite(Type t)
++        {
++            if (t.IsPrimitive || t.IsPointer || t.IsInterface || t.IsAbstract) return false;
++            if (typeof(Delegate).IsAssignableFrom(t)) return false;
++            if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(Nullable<>)) return false;
++            if (t.IsValueType && t.Namespace == "UnityEngine") return true;
++            // 基础类库的类型 (Dictionary、HashSet 等) 即使标了 [Serializable]，Unity 也不序列化
++            if (t.Assembly == typeof(object).Assembly) return false;
++            if (t.GetCustomAttribute<SerializableAttribute>() == null) return false;
++            if (t.IsGenericTypeDefinition) return false;
++            if (t.IsClass && t.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) == null) return false;
++            return t.IsClass || t.IsValueType;
++        }
++
++        /// <summary>按 JSON 对象填充实例 (值类型返回新的装箱值)，随后规范化 null</summary>
++        public static object Populate(object instance, Type type, Dictionary<string, object> json, int depth)
++        {
++            foreach (FieldInfo f in Fields(type))
++            {
++                if (!json.TryGetValue(f.Name, out object node)) continue;
++                object current = f.GetValue(instance);
++                if (TryRead(f.FieldType, node, current, depth + 1, out object value)) f.SetValue(instance, value);
++            }
++            Normalize(instance, type, depth);
++            return instance;
++        }
++
++        /// <summary>读取一个字段值；类型不符或不支持时返回 false (保持原值)</summary>
++        private static bool TryRead(Type t, object node, object current, int depth, out object value)
++        {
++            value = null;
++            switch (Classify(t))
++            {
++                case Kind.String:
++                    if (node is string s) { value = s; return true; }
++                    return false;
++                case Kind.Bool:
++                    if (node is bool b) { value = b; return true; }
++                    return false;
++                case Kind.Integer:
++                    if (node is JsonText.Number n && n.TryInteger(out long l)) { value = ConvertInteger(t, l, n); return true; }
++                    return false;
++                case Kind.Float:
++                    if (node is JsonText.Number fn) { double d = fn.Double; value = t == typeof(float) ? (object)(float)d : d; return true; }
++                    return false;
++                case Kind.Enum:
++                    if (node is JsonText.Number en && en.TryInteger(out long ev)) { value = Enum.ToObject(t, ev); return true; }
++                    return false;
++                case Kind.UnityObject:
++                    return false;
++                case Kind.Composite:
++                    if (!(node is Dictionary<string, object> obj)) return false;
++                    if (depth > JsonUtility.MaxDepth) return false;
++                    object inst = current ?? Create(t);
++                    value = Populate(inst, t, obj, depth);
++                    return true;
++                case Kind.Array:
++                {
++                    if (!(node is List<object> arr)) return false;
++                    Type e = t.GetElementType();
++                    Array result = Array.CreateInstance(e, arr.Count);
++                    for (int i = 0; i < arr.Count; i++) result.SetValue(ReadElement(e, arr[i], depth), i);
++                    value = result;
++                    return true;
++                }
++                case Kind.List:
++                {
++                    if (!(node is List<object> arr)) return false;
++                    Type e = t.GetGenericArguments()[0];
++                    var list = (IList)Activator.CreateInstance(t);
++                    for (int i = 0; i < arr.Count; i++) list.Add(ReadElement(e, arr[i], depth));
++                    value = list;
++                    return true;
++                }
++                default:
++                    return false;
++            }
++        }
++
++        /// <summary>集合元素：读取失败时为该类型的默认值 (class 为默认对象，string 为 "")</summary>
++        private static object ReadElement(Type e, object node, int depth)
++        {
++            if (TryRead(e, node, null, depth, out object v)) return v;
++            return DefaultOf(e, depth);
++        }
++
++        private static object ConvertInteger(Type t, long l, JsonText.Number n)
++        {
++            if (t == typeof(ulong)) return n.TryUInt64(out ulong u) ? u : unchecked((ulong)l);
++            if (t == typeof(int)) return unchecked((int)l);
++            if (t == typeof(uint)) return unchecked((uint)l);
++            if (t == typeof(long)) return l;
++            if (t == typeof(short)) return unchecked((short)l);
++            if (t == typeof(ushort)) return unchecked((ushort)l);
++            if (t == typeof(byte)) return unchecked((byte)l);
++            if (t == typeof(sbyte)) return unchecked((sbyte)l);
++            return unchecked((char)l);
++        }
++
++        /// <summary>该类型在 Unity 序列化下的"空"值：string 为 ""，集合为空，class 为默认对象 (深度超限为 null)，值类型为默认值</summary>
++        public static object DefaultOf(Type t, int depth)
++        {
++            switch (Classify(t))
++            {
++                case Kind.String: return string.Empty;
++                case Kind.Array: return Array.CreateInstance(t.GetElementType(), 0);
++                case Kind.List: return Activator.CreateInstance(t);
++                case Kind.Composite:
++                    if (!t.IsValueType && depth > JsonUtility.MaxDepth) return null;
++                    object inst = Create(t);
++                    Normalize(inst, t, depth);
++                    return inst;
++                case Kind.UnityObject: return null;
++                default: return t.IsValueType ? Activator.CreateInstance(t) : null;
++            }
++        }
++
++        /// <summary>Unity 序列化不保留 null：逐层把 null 的 string / 集合 / class 字段换成空值，并规范化已有的子对象与集合元素</summary>
++        public static void Normalize(object instance, Type type, int depth)
++        {
++            if (instance == null) return;
++            foreach (FieldInfo f in Fields(type))
++            {
++                object v = f.GetValue(instance);
++                Kind k = Classify(f.FieldType);
++                if (v == null)
++                {
++                    object empty = DefaultOf(f.FieldType, depth + 1);
++                    if (empty != null) f.SetValue(instance, empty);
++                    continue;
++                }
++                if (k == Kind.Composite)
++                {
++                    if (f.FieldType.IsValueType)
++                    {
++                        Normalize(v, f.FieldType, depth + 1);
++                        f.SetValue(instance, v);
++                    }
++                    else if (depth + 1 <= JsonUtility.MaxDepth) Normalize(v, f.FieldType, depth + 1);
++                }
++                else if (k == Kind.Array || k == Kind.List)
++                {
++                    Type e = k == Kind.Array ? f.FieldType.GetElementType() : f.FieldType.GetGenericArguments()[0];
++                    Kind ek = Classify(e);
++                    if (ek != Kind.Composite && ek != Kind.String) continue;
++                    var items = (IList)v;
++                    for (int i = 0; i < items.Count; i++)
++                    {
++                        object item = items[i];
++                        if (item == null) { items[i] = DefaultOf(e, depth + 1); continue; }
++                        if (ek == Kind.Composite)
++                        {
++                            Normalize(item, e, depth + 1);
++                            if (e.IsValueType) items[i] = item;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    /// <summary>
++    /// 严格 JSON (RFC 8259) 解析与输出：不支持注释与尾逗号 (与 Unity 一致，不合法时抛出 ArgumentException)
++    /// 对象 → Dictionary (重复键取第一次出现)，数组 → List，数字保留原文 (Number)，true/false → bool，null → null
++    /// </summary>
++    internal static class JsonText
++    {
++        public sealed class Number
++        {
++            public readonly string Text;
++            public Number(string text) { Text = text; }
++            public double Double => double.Parse(Text, NumberStyles.Float, CultureInfo.InvariantCulture);
++
++            public bool TryInteger(out long value)
++            {
++                if (long.TryParse(Text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out value)) return true;
++                if (ulong.TryParse(Text, NumberStyles.None, CultureInfo.InvariantCulture, out ulong u)) { value = unchecked((long)u); return true; }
++                double d = Double;
++                if (double.IsNaN(d) || double.IsInfinity(d)) return false;
++                value = (long)d;
++                return true;
++            }
++
++            public bool TryUInt64(out ulong value) => ulong.TryParse(Text, NumberStyles.None, CultureInfo.InvariantCulture, out value);
++        }
++
++        public static object Parse(string json)
++        {
++            int pos = 0;
++            SkipWs(json, ref pos);
++            object v = ReadValue(json, ref pos, 0);
++            SkipWs(json, ref pos);
++            if (pos != json.Length) throw Error("The document root must not be followed by other values.", pos);
++            return v;
++        }
++
++        private static ArgumentException Error(string msg, int pos) => new ArgumentException($"JSON parse error: {msg} (at {pos})");
++
++        private static void SkipWs(string s, ref int p)
++        {
++            while (p < s.Length && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
++        }
++
++        private static object ReadValue(string s, ref int p, int nesting)
++        {
++            if (nesting > 512) throw Error("Nesting too deep.", p);
++            if (p >= s.Length) throw Error("Invalid value.", p);
++            char c = s[p];
++            switch (c)
++            {
++                case '{':
++                {
++                    p++;
++                    var obj = new Dictionary<string, object>(StringComparer.Ordinal);
++                    SkipWs(s, ref p);
++                    if (p < s.Length && s[p] == '}') { p++; return obj; }
++                    while (true)
++                    {
++                        SkipWs(s, ref p);
++                        if (p >= s.Length || s[p] != '"') throw Error("Missing a name for object member.", p);
++                        string key = ReadString(s, ref p);
++                        SkipWs(s, ref p);
++                        if (p >= s.Length || s[p] != ':') throw Error("Missing a colon after a name of object member.", p);
++                        p++;
++                        SkipWs(s, ref p);
++                        object v = ReadValue(s, ref p, nesting + 1);
++                        if (!obj.ContainsKey(key)) obj[key] = v;
++                        SkipWs(s, ref p);
++                        if (p < s.Length && s[p] == ',') { p++; continue; }
++                        if (p < s.Length && s[p] == '}') { p++; return obj; }
++                        throw Error("Missing a comma or '}' after an object member.", p);
++                    }
++                }
++                case '[':
++                {
++                    p++;
++                    var arr = new List<object>();
++                    SkipWs(s, ref p);
++                    if (p < s.Length && s[p] == ']') { p++; return arr; }
++                    while (true)
++                    {
++                        SkipWs(s, ref p);
++                        arr.Add(ReadValue(s, ref p, nesting + 1));
++                        SkipWs(s, ref p);
++                        if (p < s.Length && s[p] == ',') { p++; continue; }
++                        if (p < s.Length && s[p] == ']') { p++; return arr; }
++                        throw Error("Missing a comma or ']' after an array element.", p);
++                    }
++                }
++                case '"':
++                    return ReadString(s, ref p);
++                case 't':
++                    Expect(s, ref p, "true"); return true;
++                case 'f':
++                    Expect(s, ref p, "false"); return false;
++                case 'n':
++                    Expect(s, ref p, "null"); return null;
++                default:
++                    if (c == '-' || (c >= '0' && c <= '9')) return ReadNumber(s, ref p);
++                    throw Error("Invalid value.", p);
++            }
++        }
++
++        private static void Expect(string s, ref int p, string word)
++        {
++            if (string.CompareOrdinal(s, p, word, 0, word.Length) != 0) throw Error("Invalid value.", p);
++            p += word.Length;
++        }
++
++        private static Number ReadNumber(string s, ref int p)
++        {
++            int start = p;
++            if (s[p] == '-') p++;
++            if (p >= s.Length) throw Error("Invalid value.", p);
++            if (s[p] == '0') p++;
++            else if (s[p] >= '1' && s[p] <= '9') { while (p < s.Length && char.IsDigit(s[p])) p++; }
++            else throw Error("Invalid value.", p);
++            if (p < s.Length && s[p] == '.')
++            {
++                p++;
++                if (p >= s.Length || !char.IsDigit(s[p])) throw Error("Missing fraction part in number.", p);
++                while (p < s.Length && char.IsDigit(s[p])) p++;
++            }
++            if (p < s.Length && (s[p] == 'e' || s[p] == 'E'))
++            {
++                p++;
++                if (p < s.Length && (s[p] == '+' || s[p] == '-')) p++;
++                if (p >= s.Length || !char.IsDigit(s[p])) throw Error("Missing exponent in number.", p);
++                while (p < s.Length && char.IsDigit(s[p])) p++;
++            }
++            return new Number(s.Substring(start, p - start));
++        }
++
++        private static string ReadString(string s, ref int p)
++        {
++            p++; // 开头的引号
++            var sb = new StringBuilder();
++            while (true)
++            {
++                if (p >= s.Length) throw Error("Missing a closing quotation mark in string.", p);
++                char c = s[p++];
++                if (c == '"') return sb.ToString();
++                if (c < 0x20) throw Error("Invalid encoding in string.", p - 1);
++                if (c != '\\') { sb.Append(c); continue; }
++                if (p >= s.Length) throw Error("Invalid escape character in string.", p);
++                char e = s[p++];
++                switch (e)
++                {
++                    case '"': sb.Append('"'); break;
++                    case '\\': sb.Append('\\'); break;
++                    case '/': sb.Append('/'); break;
++                    case 'b': sb.Append('\b'); break;
++                    case 'f': sb.Append('\f'); break;
++                    case 'n': sb.Append('\n'); break;
++                    case 'r': sb.Append('\r'); break;
++                    case 't': sb.Append('\t'); break;
++                    case 'u':
++                        if (p + 4 > s.Length || !int.TryParse(s.Substring(p, 4), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out int code))
++                            throw Error("Incorrect hex digit after \\u escape in string.", p);
++                        sb.Append((char)code);
++                        p += 4;
++                        break;
++                    default:
++                        throw Error("Invalid escape character in string.", p - 1);
++                }
++            }
++        }
++
++        // ---------------- 输出 ----------------
++
++        public static void WriteObject(StringBuilder sb, object obj, Type type, bool pretty, int indent)
++        {
++            FieldInfo[] fields = SerializedTypes.Fields(type);
++            sb.Append('{');
++            for (int i = 0; i < fields.Length; i++)
++            {
++                if (i > 0) sb.Append(',');
++                if (pretty) { sb.Append('\n'); sb.Append(' ', (indent + 1) * 4); }
++                WriteString(sb, fields[i].Name);
++                sb.Append(pretty ? ": " : ":");
++                WriteValue(sb, fields[i].GetValue(obj), fields[i].FieldType, pretty, indent + 1, indent + 1);
++            }
++            if (pretty && fields.Length > 0) { sb.Append('\n'); sb.Append(' ', indent * 4); }
++            sb.Append('}');
++        }
++
++        private static void WriteValue(StringBuilder sb, object v, Type t, bool pretty, int indent, int depth)
++        {
++            switch (SerializedTypes.Classify(t))
++            {
++                case SerializedTypes.Kind.String: WriteString(sb, (string)v ?? string.Empty); break;
++                case SerializedTypes.Kind.Bool: sb.Append((bool)v ? "true" : "false"); break;
++                case SerializedTypes.Kind.Integer:
++                    sb.Append(t == typeof(char) ? ((int)(char)v).ToString(CultureInfo.InvariantCulture) : Convert.ToString(v, CultureInfo.InvariantCulture));
++                    break;
++                case SerializedTypes.Kind.Float:
++                    sb.Append(t == typeof(float) ? ((float)v).ToString("R", CultureInfo.InvariantCulture) : ((double)v).ToString("R", CultureInfo.InvariantCulture));
++                    break;
++                case SerializedTypes.Kind.Enum:
++                    sb.Append(Convert.ToInt64(v, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture));
++                    break;
++                case SerializedTypes.Kind.UnityObject:
++                    sb.Append(pretty ? "{\n" + new string(' ', (indent + 1) * 4) + "\"instanceID\": 0\n" + new string(' ', indent * 4) + "}" : "{\"instanceID\":0}");
++                    break;
++                case SerializedTypes.Kind.Composite:
++                    if (v == null) v = SerializedTypes.DefaultOf(t, depth);
++                    if (v == null) { sb.Append("{}"); break; }
++                    WriteObject(sb, v, t, pretty, indent);
++                    break;
++                case SerializedTypes.Kind.Array:
++                case SerializedTypes.Kind.List:
++                {
++                    Type e = t.IsArray ? t.GetElementType() : t.GetGenericArguments()[0];
++                    var items = (IList)v;
++                    sb.Append('[');
++                    int n = items != null ? items.Count : 0;
++                    for (int i = 0; i < n; i++)
++                    {
++                        if (i > 0) sb.Append(',');
++                        if (pretty) { sb.Append('\n'); sb.Append(' ', (indent + 1) * 4); }
++                        WriteValue(sb, items[i], e, pretty, indent + 1, depth + 1);
++                    }
++                    if (pretty && n > 0) { sb.Append('\n'); sb.Append(' ', indent * 4); }
++                    sb.Append(']');
++                    break;
++                }
++                default:
++                    sb.Append("null");
++                    break;
++            }
++        }
++
++        public static void WriteString(StringBuilder sb, string s)
++        {
++            sb.Append('"');
++            foreach (char c in s)
++            {
++                switch (c)
++                {
++                    case '"': sb.Append("\\\""); break;
++                    case '\\': sb.Append("\\\\"); break;
++                    case '\b': sb.Append("\\b"); break;
++                    case '\f': sb.Append("\\f"); break;
++                    case '\n': sb.Append("\\n"); break;
++                    case '\r': sb.Append("\\r"); break;
++                    case '\t': sb.Append("\\t"); break;
++                    default:
++                        if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
++                        else sb.Append(c);
++                        break;
++                }
++            }
++            sb.Append('"');
++        }
++    }
++}
+diff --git a/Tests/LogicTests/Stubs/UnityStubs.cs b/Tests/LogicTests/Stubs/UnityStubs.cs
+index 5cb63d1..b03e0a6 100644
+--- a/Tests/LogicTests/Stubs/UnityStubs.cs
++++ b/Tests/LogicTests/Stubs/UnityStubs.cs
+@@ -1,17 +1,109 @@
+-// Unity 替身 (只用于 Tests/LogicTests 命令行测试，不进入游戏)
+-// 规则：只放逻辑层用到的 Unity 类型；凡是逻辑会依赖其结果的 API (如 Mathf、Vector2Int.RoundToInt) 必须与 Unity 语义一致；
+-//       不在这里写任何游戏逻辑。逻辑层新用到 Unity API 时在此补充。详见 .agents/testing.md
++// Unity 替身 (只用于不依赖 Unity 编译逻辑层：Tests/LogicTests 命令行测试、无头客户端、服务器校验器，不进入游戏)
++// 规则：只放逻辑层用到的 Unity 类型；凡是逻辑会依赖其结果的 API (如 Mathf、Vector2Int.RoundToInt、AddComponent / SetActive 触发 Awake、
++//       JsonUtility) 必须与 Unity 语义一致；不在这里写任何游戏逻辑。逻辑层新用到 Unity API 时在此补充。详见 .agents/testing.md
+ using System;
++using System.Collections.Generic;
++using System.Reflection;
+ namespace UnityEngine {
+-  public class Object { public string name; public static void Destroy(Object o){} }
+-  public class Component : Object { public GameObject gameObject; public Transform transform; public T GetComponent<T>(){return default;} public T[] GetComponentsInChildren<T>(bool b=false){return null;} public T GetComponentInChildren<T>(bool b=false){return default;} }
+-  public class Behaviour : Component { public bool enabled; }
++  public class Object {
++    public string name;
++    public static void Destroy(Object o){}
++    public static void Destroy(Object o, float t){}
++    public static void DestroyImmediate(Object o){}
++  }
++
++  /// <summary>
++  /// 组件：gameObject / transform 由 GameObject.AddComponent 设置；GetComponent 按 Unity 语义在所属 GameObject 上查找
++  /// </summary>
++  public class Component : Object {
++    public GameObject gameObject; public Transform transform;
++    public T GetComponent<T>() => gameObject != null ? gameObject.GetComponent<T>() : default;
++    public T[] GetComponentsInChildren<T>(bool b=false) => gameObject != null ? gameObject.GetComponents<T>() : Array.Empty<T>();
++    public T GetComponentInChildren<T>(bool b=false) => GetComponent<T>();
++  }
++  public class Behaviour : Component { public bool enabled = true; }
+   public class MonoBehaviour : Behaviour {}
+-  public class ScriptableObject : Object {}
+-  public class GameObject : Object { public Transform transform; public int GetInstanceID(){return 0;} }
++
++  public class ScriptableObject : Object {
++    /// <summary>与 Unity 一致：创建实例并调用 Awake / OnEnable</summary>
++    public static T CreateInstance<T>() where T : ScriptableObject {
++      T so = Activator.CreateInstance<T>();
++      so.name = string.Empty;
++      Lifecycle.Invoke(so, "Awake");
++      Lifecycle.Invoke(so, "OnEnable");
++      return so;
++    }
++  }
++
++  /// <summary>
++  /// 与 Unity 一致的组件生命周期 (逻辑层依赖)：
++  /// - 新建 GameObject 默认激活，自带 Transform；
++  /// - AddComponent 时若 GameObject 已激活，立即调用该组件的 Awake，否则在首次 SetActive(true) 时按添加顺序调用 (每个组件只调用一次)；
++  /// - 激活时 Behaviour (enabled) 再调用 OnEnable，失活时调用 OnDisable；Destroy 为空操作 (无头环境没有场景，由 GC 回收)
++  /// </summary>
++  public class GameObject : Object {
++    public Transform transform;
++    private readonly List<Component> _components = new List<Component>(4);
++    private readonly HashSet<Component> _awakened = new HashSet<Component>();
++    private bool _activeSelf = true;
++    public GameObject() : this("New Game Object") {}
++    public GameObject(string name) { this.name = name; transform = new Transform { gameObject = this, name = name }; transform.transform = transform; _components.Add(transform); }
++    public bool activeSelf => _activeSelf;
++    public bool activeInHierarchy => _activeSelf;
++    public int GetInstanceID() => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
++    public T AddComponent<T>() where T : Component {
++      T comp = Activator.CreateInstance<T>();
++      comp.gameObject = this; comp.transform = transform; comp.name = name;
++      _components.Add(comp);
++      if (_activeSelf) Activate(comp);
++      return comp;
++    }
++    public T GetComponent<T>() {
++      foreach (Component c in _components) if (c is T t) return t;
++      return default;
++    }
++    public T[] GetComponents<T>() {
++      var list = new List<T>();
++      foreach (Component c in _components) if (c is T t) list.Add(t);
++      return list.ToArray();
++    }
++    public void SetActive(bool value) {
++      if (_activeSelf == value) return;
++      _activeSelf = value;
++      Component[] snapshot = _components.ToArray();
++      foreach (Component c in snapshot) {
++        if (value) Activate(c);
++        else if (c is Behaviour b && b.enabled) Lifecycle.Invoke(c, "OnDisable");
++      }
++    }
++    private void Activate(Component c) {
++      if (_awakened.Add(c)) Lifecycle.Invoke(c, "Awake");
++      if (c is Behaviour b && b.enabled) Lifecycle.Invoke(c, "OnEnable");
++    }
++  }
++
++  /// <summary>按名称调用 Unity 消息方法 (无参实例方法，含私有与基类声明)，结果按类型缓存</summary>
++  internal static class Lifecycle {
++    private static readonly Dictionary<(Type, string), MethodInfo> Cache = new Dictionary<(Type, string), MethodInfo>();
++    public static void Invoke(object target, string message) {
++      MethodInfo m;
++      lock (Cache) {
++        var key = (target.GetType(), message);
++        if (!Cache.TryGetValue(key, out m)) {
++          for (Type t = key.Item1; t != null && m == null; t = t.BaseType)
++            m = t.GetMethod(message, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly, null, Type.EmptyTypes, null);
++          Cache[key] = m;
++        }
++      }
++      if (m == null) return;
++      try { m.Invoke(target, null); }
++      catch (TargetInvocationException e) when (e.InnerException != null) { throw e.InnerException; }
++    }
++  }
++
+   public class Transform : Component { public Vector3 position; public Vector3 localPosition; }
+   public class Sprite : Object {}
+-  public class TextAsset : Object { public string text; }
++  public class TextAsset : Object { public string text; public TextAsset() { text = string.Empty; } public TextAsset(string text) { this.text = text ?? string.Empty; } }
+   public struct Color { public float r,g,b,a; public Color(float r,float g,float b,float a=1){this.r=r;this.g=g;this.b=b;this.a=a;} public static Color white => new Color(1,1,1,1); }
+   public struct Quaternion { public static Quaternion identity => default; }
+   public struct Vector2 { public float x,y; public Vector2(float x,float y){this.x=x;this.y=y;} public static Vector2 zero=>default;
+@@ -22,13 +114,22 @@ public struct Vector2Int { public int x,y; public Vector2Int(int x,int y){this.x
+     public static Vector2Int operator+(Vector2Int a,Vector2Int b)=>new Vector2Int(a.x+b.x,a.y+b.y); }
+   public struct Vector3 { public float x,y,z; public Vector3(float x,float y,float z){this.x=x;this.y=y;this.z=z;} public Vector3(float x,float y){this.x=x;this.y=y;this.z=0;} public static Vector3 zero=>default; public static Vector3 forward=>default; }
+   public static class Mathf { public static float Clamp(float v,float a,float b)=>v<a?a:(v>b?b:v); public static int Clamp(int v,int a,int b)=>v<a?a:(v>b?b:v); public static float Abs(float v)=>System.Math.Abs(v); public static int Max(int a,int b)=>System.Math.Max(a,b); public static float Max(float a,float b)=>System.Math.Max(a,b); public static int Min(int a,int b)=>System.Math.Min(a,b); public static float Min(float a,float b)=>System.Math.Min(a,b); public static float Clamp01(float v)=>Clamp(v,0f,1f); public static int RoundToInt(float f)=>(int)System.Math.Round(f); }
+-  public static class Debug { public static void Log(object o){} public static void LogWarning(object o){} public static int ErrorCount; public static string LastError; public static void LogError(object o){ ErrorCount++; LastError = o?.ToString(); } }
++
++  /// <summary>
++  /// 日志替身：ErrorCount / LastError 供测试断言；Sink 为宿主 (无头客户端 / 服务器) 可选的日志出口，不影响逻辑
++  /// </summary>
++  public static class Debug {
++    public static int ErrorCount; public static string LastError;
++    public static Action<string, string> Sink;
++    public static void Log(object o){ Sink?.Invoke("log", o?.ToString()); }
++    public static void LogWarning(object o){ Sink?.Invoke("warning", o?.ToString()); }
++    public static void LogError(object o){ System.Threading.Interlocked.Increment(ref ErrorCount); LastError = o?.ToString(); Sink?.Invoke("error", LastError); }
++  }
+   public static class Time { public static float deltaTime; }
+   public static class Resources { public static T Load<T>(string p) where T:Object => default; }
+-  public static class JsonUtility { public static T FromJson<T>(string s)=>default; }
+   public class TooltipAttribute : Attribute { public TooltipAttribute(string s){} }
+   public class HeaderAttribute : Attribute { public HeaderAttribute(string s){} }
+   public class HideInInspector : Attribute {}
+-  public class SerializeField : Attribute {}
++  [AttributeUsage(AttributeTargets.Field)] public class SerializeField : Attribute {}
+   public class CreateAssetMenuAttribute : Attribute { public string fileName, menuName; }
+ }
+diff --git a/Tests/LogicTests/run_all.ps1 b/Tests/LogicTests/run_all.ps1
+index 6bfec73..23c0418 100644
+--- a/Tests/LogicTests/run_all.ps1
++++ b/Tests/LogicTests/run_all.ps1
+@@ -2,7 +2,7 @@
+ .SYNOPSIS
+     KiHan 逻辑层全量测试运行脚本 (PowerShell 版)
+ .DESCRIPTION
+-    编译检查 netstandard2.1 并依次执行各测试工程 (Combat, Skill, Jump, HitGC, Hurt, Stride, Match)。
++    编译检查 netstandard2.1 并依次执行各测试工程 (Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless)。
+     适用于 Windows PowerShell / PowerShell Core，不需要 Unity。
+ .PARAMETER Project
+     可选。指定仅运行单个工程，例如: -Project Combat
+@@ -33,7 +33,7 @@ if (-not $dotnetCmd) {
+ }
+ 
+ $fail = 0
+-$targets = @("Combat", "Skill", "Jump", "HitGC", "Hurt", "Stride", "Match")
++$targets = @("Combat", "Skill", "Jump", "HitGC", "Hurt", "Stride", "Match", "Headless")
+ if ($Project) {
+     if ($targets -contains $Project -or $Project -eq "Compile") {
+         if ($Project -eq "Compile") {
+@@ -42,7 +42,7 @@ if ($Project) {
+             $targets = @($Project)
+         }
+     } else {
+-        Write-Host "[ERROR] 未知工程: $Project。可选值: Compile, Combat, Skill, Jump, HitGC, Hurt, Stride, Match" -ForegroundColor Red
++        Write-Host "[ERROR] 未知工程: $Project。可选值: Compile, Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless" -ForegroundColor Red
+         exit 1
+     }
+ }
+diff --git a/Tests/LogicTests/run_all.sh b/Tests/LogicTests/run_all.sh
+index d29f32d..9accc57 100755
+--- a/Tests/LogicTests/run_all.sh
++++ b/Tests/LogicTests/run_all.sh
+@@ -10,7 +10,7 @@ out=$(dotnet build Compile/Compile.csproj -nologo -v q 2>&1); code=$?
+ echo "$out" | grep -E " error | warning |Warning\(s\)|Error\(s\)" || true
+ [ $code -ne 0 ] && { echo "  [FAIL] 编译失败"; fail=1; }
+ 
+-for t in Combat Skill Jump HitGC Hurt Stride Match; do
++for t in Combat Skill Jump HitGC Hurt Stride Match Headless; do
+   echo "## $t"
+   out=$(dotnet run --project "$t/$t.csproj" -nologo -v q 2>&1); code=$?
+   echo "$out" | grep -E "\[FAIL\]|全部通过|失败 [0-9]+ 项|same=|托管分配|Exception" || true
+-- 
+2.43.0
+

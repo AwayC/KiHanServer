@@ -1,0 +1,439 @@
+From 0f4b90bd44946d1cff3d46abdba7fea837d7e3ce Mon Sep 17 00:00:00 2001
+From: Jwz-git <2653667536@qq.com>
+Date: Wed, 9 Dec 2026 13:12:28 +0000
+Subject: [PATCH] =?UTF-8?q?mirror:=20M-004=20=E9=80=BB=E8=BE=91=E7=8A=B6?=
+ =?UTF-8?q?=E6=80=81=E5=93=88=E5=B8=8C=20BattleStateHash=20(P3)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .agents/testing.md                          |   2 +
+ Assets/Scripts/Game/Core/BattleStateHash.cs | 212 ++++++++++++++++++++
+ Tests/LogicTests/LogicSources.props         |   2 +-
+ Tests/LogicTests/Session/Session.csproj     |   5 +
+ Tests/LogicTests/Session/SessionTest.cs     | 109 ++++++++++
+ Tests/LogicTests/run_all.ps1                |   6 +-
+ Tests/LogicTests/run_all.sh                 |   2 +-
+ 7 files changed, 333 insertions(+), 5 deletions(-)
+ create mode 100644 ClientMirror/Assets/Scripts/Game/Core/BattleStateHash.cs
+ create mode 100644 ClientMirror/Tests/LogicTests/Session/Session.csproj
+ create mode 100644 ClientMirror/Tests/LogicTests/Session/SessionTest.cs
+
+diff --git a/.agents/testing.md b/.agents/testing.md
+index f52372c..4ec7c7e 100644
+--- a/.agents/testing.md
++++ b/.agents/testing.md
+@@ -46,6 +46,8 @@ Tests/LogicTests/
+   HitGC/               # 连续命中 1000 帧的托管分配
+   Match/               # 3v3 车轮战对局 (BattleMatch)：阶段时长、KO / 时间耗尽 / 平局、换人请求、整场结果与完胜
+   Headless/            # Unity 替身语义：组件生命周期 (AddComponent / SetActive 触发 Awake)、JsonUtility 的 Unity 序列化规则
++  Session/             # 逻辑状态哈希 (BattleStateHash) 与对局会话 (BattleSession)：逐帧确定性、哈希敏感性、零分配
++  Shared/              # 测试共用：DevRoster (代码构造的开发角色包，注入注册表)
+   Hurt/ Stride/        # 历史逐帧打印用例 (人工核对，无断言)
+   run_all.sh
+ ```
+diff --git a/Assets/Scripts/Game/Core/BattleStateHash.cs b/Assets/Scripts/Game/Core/BattleStateHash.cs
+new file mode 100644
+index 0000000..86672b8
+--- /dev/null
++++ b/Assets/Scripts/Game/Core/BattleStateHash.cs
+@@ -0,0 +1,212 @@
++using TrueSync;
++
++namespace KiHan.Logic
++{
++    /// <summary>
++    /// 逻辑状态哈希 (FNV-1a 64)：联机双端与服务器校验器逐帧比对，判定是否不同步。
++    ///
++    /// 只读逻辑状态，不修改世界、不分配内存；不使用 GetHashCode (跨进程 / 跨平台不稳定)。
++    /// 定点数取原始值 (FP.RawValue)，字符串按长度 + UTF-16 码元，整数按小端字节序输入。
++    /// 覆盖：帧号、下一个实体编号；对局阶段 / 阶段帧 / 回合 / 双方阵容下标 / 剩余帧 / 回合与整场结果；
++    /// 按 EntityId 升序的全部角色与生成物：身份 (实体 / 角色 / 阵营 / 槽位)、位置与速度、血量、查克拉与技能 CD / 换段窗口、
++    /// 当前动作与动画帧、受击状态及各计时、朝向、抓取 / 放逐关系、生成物寿命、Buff (id、剩余帧、层编号)。
++    /// 新增影响逻辑结果的状态时同步加入这里，并递增 GameConfig.LOGIC_VERSION。
++    /// </summary>
++    public static class BattleStateHash
++    {
++        public const ulong OffsetBasis = 14695981039346656037UL;
++        public const ulong Prime = 1099511628211UL;
++
++        public static ulong Compute(BattleWorld world, BattleMatch match)
++        {
++            var h = new Fnv1a64(OffsetBasis);
++            if (world == null) return h.Value;
++
++            h.Add(world.FrameId);
++            h.Add(world.NextEntityId);
++
++            if (match != null)
++            {
++                h.Add(1);
++                h.Add(match.LineupSize);
++                h.Add((int)match.Phase);
++                h.Add(match.PhaseTick);
++                h.Add(match.Round);
++                h.Add(match.RemainingTicks);
++                h.Add(match.P1Index);
++                h.Add(match.P2Index);
++                h.Add((int)match.RoundResult);
++                h.Add((int)match.EndReason);
++                h.Add((int)match.Result);
++            }
++            else
++            {
++                h.Add(0);
++            }
++
++            var characters = world.Characters;
++            h.Add(characters.Count);
++            int previous = int.MinValue;
++            for (int i = 0; i < characters.Count; i++)
++            {
++                CharacterObj cha = characters[i];
++                // BattleWorld 按 EntityId 升序插入且 ID 唯一；顺序被破坏说明世界状态已损坏
++                if (cha.EntityId <= previous) throw new System.InvalidOperationException($"[BattleStateHash] 角色未按 EntityId 升序: {previous} -> {cha.EntityId}");
++                previous = cha.EntityId;
++                AddCharacter(ref h, cha);
++            }
++            return h.Value;
++        }
++
++        private static void AddCharacter(ref Fnv1a64 h, CharacterObj cha)
++        {
++            h.Add(cha.EntityId);
++            h.Add(cha.CharacterId);
++            h.Add(cha.TeamId);
++            h.Add(cha.InputSlot);
++
++            h.Add(cha.motion.Position.x);
++            h.Add(cha.motion.Position.y);
++            h.Add(cha.motion.Position.z);
++            h.Add(cha.motion.VelocityX);
++            h.Add(cha.motion.VelocityY);
++            h.Add(cha.motion.VelocityZ);
++            h.Add(cha.motion.GravityScale);
++
++            h.Add(cha.Hp);
++            h.Add(cha.maxHp);
++            h.Add(cha.IsDead);
++
++            ActionController action = cha.action;
++            if (action != null)
++            {
++                h.Add(action.CurrentAction.id);
++                h.Add(action.ActionSerial);
++                h.Add(action.FacingLeft);
++                FrameAnimator anim = action.anim;
++                if (anim != null)
++                {
++                    h.Add(anim.CurrentAnimKey);
++                    h.Add(anim.ElapsedFrames);
++                    h.Add(anim.CurrentStepIndex);
++                    h.Add(anim.CurrentStepElapsedTicks);
++                    h.Add(anim.Held);
++                }
++                else
++                {
++                    h.Add(-1);
++                }
++            }
++            else
++            {
++                h.Add((string)null);
++            }
++
++            h.Add((int)cha.Hurt);
++            h.Add(cha.StunTicks);
++            h.Add(cha.LieTicks);
++            h.Add(cha.InvincibleTicks);
++            h.Add(cha.BanishTicks);
++            h.Add(cha.IsPhantom);
++            h.Add(cha.GrabbedBy != null ? cha.GrabbedBy.EntityId : -1);
++            h.Add(cha.GrabTarget != null ? cha.GrabTarget.EntityId : -1);
++            h.Add(cha.BanishedBy != null ? cha.BanishedBy.EntityId : -1);
++
++            SkillController skills = cha.Skills;
++            if (skills != null)
++            {
++                h.Add(skills.Count);
++                h.Add(skills.Chakra);
++                h.Add(skills.ChakraMax);
++                h.Add(skills.CastingSkill);
++                for (int s = 0; s < skills.Count; s++)
++                {
++                    h.Add(skills.GetCooldown(s));
++                    h.Add(skills.GetWindow(s));
++                }
++            }
++            else
++            {
++                h.Add(-1);
++            }
++
++            if (cha.Spawn != null)
++            {
++                h.Add(cha.Spawn.id);
++                h.Add(cha.LifeTicks);
++                h.Add(cha.Despawning);
++                h.Add(cha.Owner != null ? cha.Owner.EntityId : -1);
++                h.Add(cha.SourceSkill);
++            }
++            else
++            {
++                h.Add((string)null);
++            }
++
++            BuffController buffs = cha.Buffs;
++            h.Add(buffs.Count);
++            for (int b = 0; b < buffs.Count; b++)
++            {
++                BuffInstance buff = buffs[b];
++                h.Add(buff.Info != null ? buff.Info.id : null);
++                h.Add(buff.RemainingTicks);
++                h.Add(buff.Serial);
++            }
++        }
++
++        /// <summary>FNV-1a 64 累加器 (值类型，按引用传递)</summary>
++        private struct Fnv1a64
++        {
++            public ulong Value;
++
++            public Fnv1a64(ulong seed)
++            {
++                Value = seed;
++            }
++
++            private void Byte(byte b)
++            {
++                Value ^= b;
++                Value *= Prime;
++            }
++
++            public void Add(int v) => Add(unchecked((uint)v));
++
++            public void Add(uint v)
++            {
++                Byte((byte)v);
++                Byte((byte)(v >> 8));
++                Byte((byte)(v >> 16));
++                Byte((byte)(v >> 24));
++            }
++
++            public void Add(long v)
++            {
++                ulong u = unchecked((ulong)v);
++                Add((uint)u);
++                Add((uint)(u >> 32));
++            }
++
++            public void Add(bool v) => Byte(v ? (byte)1 : (byte)0);
++
++            public void Add(FP v) => Add(v.RawValue);
++
++            /// <summary>null 与 "" 区分：null 记长度 -1</summary>
++            public void Add(string s)
++            {
++                if (s == null)
++                {
++                    Add(-1);
++                    return;
++                }
++                Add(s.Length);
++                for (int i = 0; i < s.Length; i++)
++                {
++                    char c = s[i];
++                    Byte((byte)c);
++                    Byte((byte)(c >> 8));
++                }
++            }
++        }
++    }
++}
+diff --git a/Tests/LogicTests/LogicSources.props b/Tests/LogicTests/LogicSources.props
+index a8621a0..82c3dc9 100644
+--- a/Tests/LogicTests/LogicSources.props
++++ b/Tests/LogicTests/LogicSources.props
+@@ -12,7 +12,7 @@
+     <Compile Include="$(Scripts)3rd/FixedMath/*.cs" />
+     <Compile Include="$(Scripts)Game/Math/FPMathFacade.cs" />
+     <Compile Include="$(Scripts)Game/Character/**/*.cs" />
+-    <Compile Include="$(Scripts)Game/Core/BattleWorld.cs;$(Scripts)Game/Core/BattleMatch.cs;$(Scripts)Game/Core/CharacterFactory.cs" />
++    <Compile Include="$(Scripts)Game/Core/BattleWorld.cs;$(Scripts)Game/Core/BattleMatch.cs;$(Scripts)Game/Core/CharacterFactory.cs;$(Scripts)Game/Core/BattleStateHash.cs" />
+     <Compile Include="$(Scripts)Config/CharacterManifest.cs;$(Scripts)Config/CharacterRegistry.cs;$(Scripts)Config/SecretScrollRegistry.cs;$(Scripts)Config/PlayerLoadout.cs" />
+     <Compile Include="$(Scripts)Game/Physics/*.cs;$(Scripts)Game/Method/*.cs" />
+     <Compile Include="$(Scripts)Game/LogicCommon.cs;$(Scripts)Game/GameConfig.cs;$(Scripts)Game/MapLogic.cs" />
+diff --git a/Tests/LogicTests/Session/Session.csproj b/Tests/LogicTests/Session/Session.csproj
+new file mode 100644
+index 0000000..ae74942
+--- /dev/null
++++ b/Tests/LogicTests/Session/Session.csproj
+@@ -0,0 +1,5 @@
++<Project Sdk="Microsoft.NET.Sdk">
++  <Import Project="../LogicSources.props" />
++  <PropertyGroup><TargetFramework>net8.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
++  <ItemGroup><Compile Include="SessionTest.cs;../Shared/DevRoster.cs" /></ItemGroup>
++</Project>
+diff --git a/Tests/LogicTests/Session/SessionTest.cs b/Tests/LogicTests/Session/SessionTest.cs
+new file mode 100644
+index 0000000..e53ff5a
+--- /dev/null
++++ b/Tests/LogicTests/Session/SessionTest.cs
+@@ -0,0 +1,109 @@
++using System;
++using System.Collections.Generic;
++using KiHan.Logic;
++using KiHan.Logic.AI;
++using KiHan.Math;
++using TrueSync;
++
++/// <summary>
++/// 逻辑状态哈希 (BattleStateHash)：同输入逐帧一致、输入不同则分叉、计算不修改状态、预热后零分配
++/// </summary>
++static class Program
++{
++    static int _fail;
++
++    static void Check(bool ok, string msg)
++    {
++        Console.WriteLine($"  [{(ok ? "OK" : "FAIL")}] {msg}");
++        if (!ok) _fail++;
++    }
++
++    /// <summary>两名开发角色在同一世界中由人机对打；从 perturbFrame 帧起 60 帧把 P1 的输入换成向左走 (0 不扰动)</summary>
++    sealed class Duel
++    {
++        public readonly BattleWorld World = new BattleWorld(new MapLogic());
++        public readonly CharacterObj P1;
++        public readonly CharacterObj P2;
++        private readonly IBotBrain _b1 = MeleeBotBrain.Create();
++        private readonly IBotBrain _b2 = MeleeBotBrain.Create();
++        private readonly RoomFrame _frame = new RoomFrame { InputFrames = new Dictionary<byte, InputFrame> { [1] = new InputFrame(), [2] = new InputFrame() } };
++        private readonly uint _perturbFrame;
++
++        public Duel(uint perturbFrame = 0)
++        {
++            _perturbFrame = perturbFrame;
++            var pool = new SpawnPool();
++            World.Spawner = pool;
++            pool.Prewarm(DevRoster.Melee);
++            pool.Prewarm(DevRoster.Ranged);
++            P1 = CharacterFactory.Create(DevRoster.Melee, 1, 1, 1, new FPVector3(FP.Parse("-2"), FP.Zero, FP.Zero), false, DevRoster.Scroll);
++            P2 = CharacterFactory.Create(DevRoster.Ranged, 2, 2, 2, new FPVector3(FP.Parse("2"), FP.Zero, FP.Zero), true);
++            World.AddCharacter(P1);
++            World.AddCharacter(P2);
++        }
++
++        public void Step(uint f)
++        {
++            _frame.FrameId = f;
++            foreach (InputFrame input in _frame.InputFrames.Values) { input.FrameId = f; input.JoyStickDir = JoystickDir.None; input.Buttons = ButtonMask.None; }
++            _b1.Think(P1, P2, f, _frame.InputFrames[1]);
++            _b2.Think(P2, P1, f, _frame.InputFrames[2]);
++            if (_perturbFrame > 0 && f >= _perturbFrame && f < _perturbFrame + 60)
++            {
++                _frame.InputFrames[1].JoyStickDir = 4; // 8 方向编码 4 = 左
++                _frame.InputFrames[1].Buttons = ButtonMask.None;
++            }
++            World.Tick(_frame);
++        }
++    }
++
++    static int Main()
++    {
++        DevRoster.Install();
++
++        Console.WriteLine("== 1. BattleStateHash：同输入逐帧一致，输入不同从该帧起分叉 ==");
++        {
++            var a = new Duel();
++            var b = new Duel();
++            var c = new Duel(perturbFrame: 200);
++            int firstDiff = -1, mismatchAB = 0;
++            var seen = new HashSet<ulong>();
++            for (uint f = 1; f <= 1200; f++)
++            {
++                a.Step(f); b.Step(f); c.Step(f);
++                ulong ha = BattleStateHash.Compute(a.World, null);
++                ulong hb = BattleStateHash.Compute(b.World, null);
++                ulong hc = BattleStateHash.Compute(c.World, null);
++                if (ha != hb) mismatchAB++;
++                if (firstDiff < 0 && ha != hc) firstDiff = (int)f;
++                seen.Add(ha);
++            }
++            Check(mismatchAB == 0, $"两个相同世界 1200 帧逐帧哈希一致 (不一致 {mismatchAB} 帧)");
++            Check(firstDiff >= 200 && firstDiff < 260, $"第 200 帧起改变 P1 输入，哈希在第 {firstDiff} 帧分叉 (预期 [200, 260)：之前一致，输入生效后分叉)");
++            Check(seen.Count > 1100, $"哈希随状态变化 (1200 帧中 {seen.Count} 个不同值)");
++        }
++
++        Console.WriteLine("== 2. BattleStateHash：只读、对局状态参与、预热后零分配 ==");
++        {
++            var d = new Duel();
++            for (uint f = 1; f <= 300; f++) d.Step(f);
++            ulong h1 = BattleStateHash.Compute(d.World, null);
++            ulong h2 = BattleStateHash.Compute(d.World, null);
++            Check(h1 == h2, "重复计算结果相同 (不修改状态)");
++            var match = new BattleMatch(3);
++            ulong hm = BattleStateHash.Compute(d.World, match);
++            match.Tick(d.P1, d.P2);
++            Check(hm != h1 && BattleStateHash.Compute(d.World, match) != hm, "对局阶段帧参与哈希");
++            d.P2.TakeDamage(FP.Parse("0.0000001"));
++            Check(BattleStateHash.Compute(d.World, null) != h1, "血量最小精度的变化改变哈希 (定点数原始值)");
++            long before = GC.GetAllocatedBytesForCurrentThread();
++            ulong sink = 0;
++            for (int i = 0; i < 1000; i++) sink ^= BattleStateHash.Compute(d.World, match);
++            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
++            Check(allocated == 0, $"1000 次计算托管分配 {allocated} bytes (预期 0)，sink={sink & 1}");
++        }
++
++        Console.WriteLine(_fail == 0 ? "全部通过" : $"失败 {_fail} 项");
++        return _fail == 0 ? 0 : 1;
++    }
++}
+diff --git a/Tests/LogicTests/run_all.ps1 b/Tests/LogicTests/run_all.ps1
+index 23c0418..d932f6d 100644
+--- a/Tests/LogicTests/run_all.ps1
++++ b/Tests/LogicTests/run_all.ps1
+@@ -2,7 +2,7 @@
+ .SYNOPSIS
+     KiHan 逻辑层全量测试运行脚本 (PowerShell 版)
+ .DESCRIPTION
+-    编译检查 netstandard2.1 并依次执行各测试工程 (Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless)。
++    编译检查 netstandard2.1 并依次执行各测试工程 (Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless, Session)。
+     适用于 Windows PowerShell / PowerShell Core，不需要 Unity。
+ .PARAMETER Project
+     可选。指定仅运行单个工程，例如: -Project Combat
+@@ -33,7 +33,7 @@ if (-not $dotnetCmd) {
+ }
+ 
+ $fail = 0
+-$targets = @("Combat", "Skill", "Jump", "HitGC", "Hurt", "Stride", "Match", "Headless")
++$targets = @("Combat", "Skill", "Jump", "HitGC", "Hurt", "Stride", "Match", "Headless", "Session")
+ if ($Project) {
+     if ($targets -contains $Project -or $Project -eq "Compile") {
+         if ($Project -eq "Compile") {
+@@ -42,7 +42,7 @@ if ($Project) {
+             $targets = @($Project)
+         }
+     } else {
+-        Write-Host "[ERROR] 未知工程: $Project。可选值: Compile, Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless" -ForegroundColor Red
++        Write-Host "[ERROR] 未知工程: $Project。可选值: Compile, Combat, Skill, Jump, HitGC, Hurt, Stride, Match, Headless, Session" -ForegroundColor Red
+         exit 1
+     }
+ }
+diff --git a/Tests/LogicTests/run_all.sh b/Tests/LogicTests/run_all.sh
+index 9accc57..7ef6962 100755
+--- a/Tests/LogicTests/run_all.sh
++++ b/Tests/LogicTests/run_all.sh
+@@ -10,7 +10,7 @@ out=$(dotnet build Compile/Compile.csproj -nologo -v q 2>&1); code=$?
+ echo "$out" | grep -E " error | warning |Warning\(s\)|Error\(s\)" || true
+ [ $code -ne 0 ] && { echo "  [FAIL] 编译失败"; fail=1; }
+ 
+-for t in Combat Skill Jump HitGC Hurt Stride Match Headless; do
++for t in Combat Skill Jump HitGC Hurt Stride Match Headless Session; do
+   echo "## $t"
+   out=$(dotnet run --project "$t/$t.csproj" -nologo -v q 2>&1); code=$?
+   echo "$out" | grep -E "\[FAIL\]|全部通过|失败 [0-9]+ 项|same=|托管分配|Exception" || true
+-- 
+2.43.0
+

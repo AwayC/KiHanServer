@@ -1,0 +1,337 @@
+From ad3e92a40f676c7945156a944262d3f7513c27a4 Mon Sep 17 00:00:00 2001
+From: Jwz-git <2653667536@qq.com>
+Date: Wed, 9 Dec 2026 13:36:45 +0000
+Subject: [PATCH] =?UTF-8?q?mirror:=20M-008=20=E5=A4=A7=E5=8E=85=E6=B6=88?=
+ =?UTF-8?q?=E6=81=AF=E5=8F=8C=E5=90=91=E7=BC=96=E8=A7=A3=E7=A0=81=20+=2010?=
+ =?UTF-8?q?07=20=E6=96=B0=E5=A2=9E=20game=5Fudp=5Faddr?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../Scripts/Managers/Network/LobbyMessages.cs | 166 ++++++++++++++++++
+ Tests/LogicTests/Protocol/ProtocolTest.cs     |  22 +++
+ 2 files changed, 188 insertions(+)
+
+diff --git a/Assets/Scripts/Managers/Network/LobbyMessages.cs b/Assets/Scripts/Managers/Network/LobbyMessages.cs
+index bbd7bad..adc73f2 100644
+--- a/Assets/Scripts/Managers/Network/LobbyMessages.cs
++++ b/Assets/Scripts/Managers/Network/LobbyMessages.cs
+@@ -2,6 +2,22 @@
+ 
+ namespace KiHan.Network
+ {
++    /// <summary>
++    /// 大厅命令号 (WebSocket 网关通道，每条消息 [CmdID u16 大端][Protobuf])，见 lobby-api.md
++    /// </summary>
++    public static class LobbyCmd
++    {
++        public const ushort Login = 1001;
++        public const ushort Logout = 1002;
++        public const ushort CreateRole = 1003;
++        public const ushort CreateRoleNtf = 1004;
++        public const ushort MatchGame = 1005;
++        public const ushort MatchStop = 1006;
++        public const ushort MatchGameNtf = 1007;
++        public const ushort GetPlayerData = 1008;
++        public const ushort GetOnlineCount = 1009;
++    }
++
+     public class PlayerInfo
+     {
+         public uint uid;
+@@ -38,6 +54,49 @@ public byte[] Serialize()
+         {
+             return new byte[0];
+         }
++
++        public static LoginReq Deserialize(byte[] data)
++        {
++            return new LoginReq();
++        }
++    }
++
++    // 1002：登出大厅
++    public class LogoutReq
++    {
++        public byte[] Serialize()
++        {
++            return new byte[0];
++        }
++
++        public static LogoutReq Deserialize(byte[] data)
++        {
++            return new LogoutReq();
++        }
++    }
++
++    public class LogoutRsp
++    {
++        public int err_code;
++
++        public byte[] Serialize()
++        {
++            ProtoWriter writer = new ProtoWriter();
++            if (err_code != 0) writer.WriteVarint(1, err_code);
++            return writer.ToArray();
++        }
++
++        public static LogoutRsp Deserialize(byte[] data)
++        {
++            var obj = new LogoutRsp();
++            ProtoReader reader = new ProtoReader(data);
++            while (reader.ReadTag(out int fieldNumber, out int wireType))
++            {
++                if (fieldNumber == 1) obj.err_code = reader.ReadInt32();
++                else reader.SkipField(wireType);
++            }
++            return obj;
++        }
+     }
+ 
+     public class LoginRsp
+@@ -45,6 +104,14 @@ public class LoginRsp
+         public int err_code;
+         public PlayerInfo player;
+ 
++        public byte[] Serialize()
++        {
++            ProtoWriter writer = new ProtoWriter();
++            if (err_code != 0) writer.WriteVarint(1, err_code);
++            if (player != null) writer.WriteMessage(2, player.Serialize());
++            return writer.ToArray();
++        }
++
+         public static LoginRsp Deserialize(byte[] data)
+         {
+             LoginRsp obj = new LoginRsp();
+@@ -69,12 +136,31 @@ public byte[] Serialize()
+             if (!string.IsNullOrEmpty(nickname)) writer.WriteString(1, nickname);
+             return writer.ToArray();
+         }
++
++        public static CreateRoleReq Deserialize(byte[] data)
++        {
++            var obj = new CreateRoleReq();
++            ProtoReader reader = new ProtoReader(data);
++            while (reader.ReadTag(out int fieldNumber, out int wireType))
++            {
++                if (fieldNumber == 1) obj.nickname = reader.ReadString();
++                else reader.SkipField(wireType);
++            }
++            return obj;
++        }
+     }
+ 
+     public class CreateRoleRsp
+     {
+         public int err_code;
+ 
++        public byte[] Serialize()
++        {
++            ProtoWriter writer = new ProtoWriter();
++            if (err_code != 0) writer.WriteVarint(1, err_code);
++            return writer.ToArray();
++        }
++
+         public static CreateRoleRsp Deserialize(byte[] data)
+         {
+             CreateRoleRsp obj = new CreateRoleRsp();
+@@ -90,6 +176,11 @@ public static CreateRoleRsp Deserialize(byte[] data)
+ 
+     public class CreateRoleNtf
+     {
++        public byte[] Serialize()
++        {
++            return new byte[0];
++        }
++
+         public static CreateRoleNtf Deserialize(byte[] data)
+         {
+             return new CreateRoleNtf();
+@@ -102,6 +193,11 @@ public byte[] Serialize()
+         {
+             return new byte[0];
+         }
++
++        public static GetOnlineCountReq Deserialize(byte[] data)
++        {
++            return new GetOnlineCountReq();
++        }
+     }
+ 
+     public class GetOnlineCountRsp
+@@ -109,6 +205,14 @@ public class GetOnlineCountRsp
+         public int err_code;
+         public int online_count;
+ 
++        public byte[] Serialize()
++        {
++            ProtoWriter writer = new ProtoWriter();
++            if (err_code != 0) writer.WriteVarint(1, err_code);
++            if (online_count != 0) writer.WriteVarint(2, online_count);
++            return writer.ToArray();
++        }
++
+         public static GetOnlineCountRsp Deserialize(byte[] data)
+         {
+             GetOnlineCountRsp obj = new GetOnlineCountRsp();
+@@ -129,6 +233,11 @@ public byte[] Serialize()
+         {
+             return new byte[0];
+         }
++
++        public static GetPlayerDataReq Deserialize(byte[] data)
++        {
++            return new GetPlayerDataReq();
++        }
+     }
+ 
+     public class GetPlayerDataRsp
+@@ -136,6 +245,14 @@ public class GetPlayerDataRsp
+         public int err_code;
+         public PlayerInfo player;
+ 
++        public byte[] Serialize()
++        {
++            ProtoWriter writer = new ProtoWriter();
++            if (err_code != 0) writer.WriteVarint(1, err_code);
++            if (player != null) writer.WriteMessage(2, player.Serialize());
++            return writer.ToArray();
++        }
++
+         public static GetPlayerDataRsp Deserialize(byte[] data)
+         {
+             GetPlayerDataRsp obj = new GetPlayerDataRsp();
+@@ -160,12 +277,31 @@ public byte[] Serialize()
+             if (character_id != 0) writer.WriteVarint(1, character_id);
+             return writer.ToArray();
+         }
++
++        public static MatchGameReq Deserialize(byte[] data)
++        {
++            var obj = new MatchGameReq();
++            ProtoReader reader = new ProtoReader(data);
++            while (reader.ReadTag(out int fieldNumber, out int wireType))
++            {
++                if (fieldNumber == 1) obj.character_id = reader.ReadInt32();
++                else reader.SkipField(wireType);
++            }
++            return obj;
++        }
+     }
+ 
+     public class MatchGameRsp
+     {
+         public int err_code;
+ 
++        public byte[] Serialize()
++        {
++            ProtoWriter writer = new ProtoWriter();
++            if (err_code != 0) writer.WriteVarint(1, err_code);
++            return writer.ToArray();
++        }
++
+         public static MatchGameRsp Deserialize(byte[] data)
+         {
+             MatchGameRsp obj = new MatchGameRsp();
+@@ -185,6 +321,11 @@ public byte[] Serialize()
+         {
+             return new byte[0];
+         }
++
++        public static MatchStopReq Deserialize(byte[] data)
++        {
++            return new MatchStopReq();
++        }
+     }
+ 
+     public class MatchStopRsp
+@@ -192,6 +333,14 @@ public class MatchStopRsp
+         public int err_code;
+         public bool success;
+ 
++        public byte[] Serialize()
++        {
++            ProtoWriter writer = new ProtoWriter();
++            if (err_code != 0) writer.WriteVarint(1, err_code);
++            if (success) writer.WriteBool(2, true);
++            return writer.ToArray();
++        }
++
+         public static MatchStopRsp Deserialize(byte[] data)
+         {
+             MatchStopRsp obj = new MatchStopRsp();
+@@ -206,12 +355,28 @@ public static MatchStopRsp Deserialize(byte[] data)
+         }
+     }
+ 
++    /// <summary>
++    /// 1007 匹配成功：message MatchGameNtf { int32 err_code = 1; string room_id = 2; int32 position = 3; string room_snapshot_json = 4; string game_udp_addr = 5; }
++    /// game_udp_addr 为战斗服 kcp2k 监听地址 ("ip:port")；为空时回退为网关 IP + 鉴权返回的 udp_port
++    /// </summary>
+     public class MatchGameNtf
+     {
+         public int err_code;
+         public string room_id;
+         public int position;
+         public string room_snapshot_json;
++        public string game_udp_addr;
++
++        public byte[] Serialize()
++        {
++            ProtoWriter writer = new ProtoWriter();
++            if (err_code != 0) writer.WriteVarint(1, err_code);
++            writer.WriteString(2, room_id);
++            if (position != 0) writer.WriteVarint(3, position);
++            writer.WriteString(4, room_snapshot_json);
++            writer.WriteString(5, game_udp_addr);
++            return writer.ToArray();
++        }
+ 
+         public static MatchGameNtf Deserialize(byte[] data)
+         {
+@@ -223,6 +388,7 @@ public static MatchGameNtf Deserialize(byte[] data)
+                 else if (fieldNumber == 2) obj.room_id = reader.ReadString();
+                 else if (fieldNumber == 3) obj.position = reader.ReadInt32();
+                 else if (fieldNumber == 4) obj.room_snapshot_json = reader.ReadString();
++                else if (fieldNumber == 5) obj.game_udp_addr = reader.ReadString();
+                 else reader.SkipField(wireType);
+             }
+             return obj;
+diff --git a/Tests/LogicTests/Protocol/ProtocolTest.cs b/Tests/LogicTests/Protocol/ProtocolTest.cs
+index 255ce68..b95b7ea 100644
+--- a/Tests/LogicTests/Protocol/ProtocolTest.cs
++++ b/Tests/LogicTests/Protocol/ProtocolTest.cs
+@@ -512,6 +512,28 @@ static int Main()
+             RunLossy(seed: 13, loss: 0.5, delayMs: 150, jitterMs: 80, reorder: 0.2, dup: 0.1, frames: 600);
+         }
+ 
++        Console.WriteLine("== 10. 大厅消息 1001~1009：双向编解码、1007 新增 game_udp_addr ==");
++        {
++            var ntf = new MatchGameNtf { err_code = 0, room_id = "42", position = 2, room_snapshot_json = "{\"1p\":1}", game_udp_addr = "10.0.0.5:7777" };
++            MatchGameNtf n2 = MatchGameNtf.Deserialize(ntf.Serialize());
++            Check(n2.room_id == "42" && n2.position == 2 && n2.room_snapshot_json == "{\"1p\":1}" && n2.game_udp_addr == "10.0.0.5:7777", "MatchGameNtf 往返 (含 game_udp_addr)");
++            var old = new MatchGameNtf { room_id = "42", position = 1 };
++            Check(MatchGameNtf.Deserialize(old.Serialize()).game_udp_addr == null, "game_udp_addr 为空时不写出 (客户端回退为网关 IP + udp_port)");
++            var info = new PlayerInfo { uid = 3000000001u, nickname = "测试", data_json = "{\"win\":3}" };
++            LoginRsp l2 = LoginRsp.Deserialize(new LoginRsp { err_code = 0, player = info }.Serialize());
++            Check(l2.player.uid == 3000000001u && l2.player.nickname == "测试" && l2.player.data_json == "{\"win\":3}", "LoginRsp 往返 (uid > 2^31、UTF-8 昵称)");
++            Check(LoginRsp.Deserialize(new LoginRsp { err_code = -2202 }.Serialize()).err_code == -2202, "LoginRsp -2202 (玩家不存在)");
++            Check(CreateRoleReq.Deserialize(new CreateRoleReq { nickname = "bot_001" }.Serialize()).nickname == "bot_001" && CreateRoleRsp.Deserialize(new CreateRoleRsp { err_code = -2201 }.Serialize()).err_code == -2201,
++                "CreateRole 往返");
++            Check(MatchGameReq.Deserialize(new MatchGameReq { character_id = 99001 }.Serialize()).character_id == 99001 && MatchGameRsp.Deserialize(new MatchGameRsp().Serialize()).err_code == 0,
++                "MatchGame 往返");
++            MatchStopRsp st = MatchStopRsp.Deserialize(new MatchStopRsp { success = true }.Serialize());
++            Check(st.success && GetOnlineCountRsp.Deserialize(new GetOnlineCountRsp { online_count = 200 }.Serialize()).online_count == 200
++                && GetPlayerDataRsp.Deserialize(new GetPlayerDataRsp { player = info }.Serialize()).player.uid == info.uid && LogoutRsp.Deserialize(new LogoutRsp { err_code = -2000 }.Serialize()).err_code == -2000,
++                "MatchStop / GetOnlineCount / GetPlayerData / Logout 往返");
++            Check(LobbyCmd.Login == 1001 && LobbyCmd.MatchGameNtf == 1007 && LobbyCmd.GetOnlineCount == 1009, "命令号与 lobby-api.md 一致");
++        }
++
+         Console.WriteLine(_fail == 0 ? "全部通过" : $"失败 {_fail} 项");
+         return _fail == 0 ? 0 : 1;
+     }
+-- 
+2.43.0
+
