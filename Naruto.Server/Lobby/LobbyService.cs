@@ -36,6 +36,9 @@ public sealed class LobbyService
     /// <summary>1007 game_udp_addr</summary>
     public string GameUdpAddr { get; set; } = "";
 
+    /// <summary>玩家在大厅房间期间断开网关通知 (用于中止未进房的准备房间)</summary>
+    public Action<uint> OnPlayerGatewayDisconnected { get; set; }
+
     public long ResultsReported => Interlocked.Read(ref _resultsReported);
 
     public int OnlineCount { get { lock (_lock) return _online.Count; } }
@@ -122,11 +125,14 @@ public sealed class LobbyService
     private void LoggedOut(GatewaySession s)
     {
         s.LoggedIn = false;
+        bool inRoom;
         lock (_lock)
         {
             if (_online.TryGetValue(s.Uid, out GatewaySession cur) && cur == s) _online.Remove(s.Uid);
             _queue.RemoveAll(e => e.Session == s);
+            inRoom = _inRoom.ContainsKey(s.Uid);
         }
+        if (inRoom) OnPlayerGatewayDisconnected?.Invoke(s.Uid);
     }
 
     public void OnDisconnected(GatewaySession s) => LoggedOut(s);

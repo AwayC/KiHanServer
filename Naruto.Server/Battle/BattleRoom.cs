@@ -158,7 +158,7 @@ public sealed class BattleRoom
         {
             case RoomState.Preparing:
             {
-                Player other = _players.FirstOrDefault(x => x != p && !x.Left);
+                Player other = _players.FirstOrDefault(x => x != p && x.Entered && !x.Left);
                 Log.Info("room", $"房间 {Id} {p.Info.Nickname}({p.Info.Uid}) 开局前掉线");
                 Finalize(GameOverReason.OpponentDisconnected, other?.GameId ?? 0, "rule", nowMs);
                 break;
@@ -171,6 +171,17 @@ public sealed class BattleRoom
                 else RequestEnd(EndRequest.Disconnect, nowMs);
                 break;
         }
+    }
+
+    /// <summary>准备阶段玩家网关断开且尚未进入战斗服：立即中止房间，避免对手卡在准备页</summary>
+    public void OnPlayerGatewayDisconnected(uint uid, long nowMs)
+    {
+        if (State != RoomState.Preparing) return;
+        Player p = _players.FirstOrDefault(x => x.Info.Uid == uid);
+        if (p == null || p.Entered || p.Left) return;
+        p.Left = true;
+        Log.Info("room", $"房间 {Id} {p.Info.Nickname}({p.Info.Uid}) 进房前网关断开，中止房间");
+        Finalize(GameOverReason.OpponentDisconnected, 0, "rule", nowMs);
     }
 
     // ======================= 消息 =======================
@@ -318,7 +329,7 @@ public sealed class BattleRoom
             _server.Illegal(conn, "2012 过于频繁");
             return;
         }
-        if (_pingReq.MyRttMs > 0) p.RttMs = _pingReq.MyRttMs;
+        if (_pingReq.MyRttMs > 0 || _pingReq.Seq > 1) p.RttMs = _pingReq.MyRttMs;
         _pingNtf.Seq = _pingReq.Seq;
         _pingNtf.ClientTimeMs = _pingReq.ClientTimeMs;
         _pingNtf.PlayerCount = _players.Length;
@@ -435,7 +446,8 @@ public sealed class BattleRoom
         switch (State)
         {
             case RoomState.Preparing:
-                if (nowMs - _createdAtMs > Cfg.PrepareTimeoutMs) PrepareTimeout(nowMs);
+                if (!_players.All(x => x.Entered) && nowMs - _createdAtMs > Cfg.EnterRoomTimeoutMs) EnterTimeout(nowMs);
+                else if (nowMs - _createdAtMs > Cfg.PrepareTimeoutMs) PrepareTimeout(nowMs);
                 break;
             case RoomState.Playing:
                 UpdatePlaying(nowMs);
@@ -550,6 +562,14 @@ public sealed class BattleRoom
     }
 
     // ======================= 结算 =======================
+
+    private void EnterTimeout(long nowMs)
+    {
+        List<Player> entered = _players.Where(p => p.Entered && !p.Left).ToList();
+        Log.Warn("room", $"房间 {Id} 进房超时 ({Cfg.EnterRoomTimeoutMs}ms)，已进房: {string.Join(",", entered.Select(p => $"{p.Info.Nickname}({p.GameId})"))}");
+        foreach (Player p in _players.Where(p => !p.Entered)) p.Left = true;
+        Finalize(GameOverReason.OpponentDisconnected, 0, "rule", nowMs);
+    }
 
     private void PrepareTimeout(long nowMs)
     {

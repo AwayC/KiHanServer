@@ -50,9 +50,14 @@ public sealed class HttpApi
             {
                 case "/api/register":
                 {
-                    int code = _accounts.Register(Str(body, "username"), Str(body, "password"), Str(body, "email"));
-                    Log.Info("http", $"注册 {Str(body, "username")}: {code}");
-                    await WriteAsync(ctx, new { code, msg = Msg(code) });
+                    string username = Str(body, "username");
+                    string password = Str(body, "password");
+                    int code = _accounts.Register(username, password, Str(body, "email"));
+                    Log.Info("http", $"注册 {username}: {code}");
+                    if (code == HttpErr.Ok && _accounts.Login(username, password, out string token) == HttpErr.Ok)
+                        await WriteAsync(ctx, new { code, msg = "ok", data = new { token } });
+                    else
+                        await WriteAsync(ctx, new { code, msg = Msg(code) });
                     break;
                 }
                 case "/api/login":

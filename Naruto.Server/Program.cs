@@ -94,6 +94,7 @@ public static class Program
         var lobby = new LobbyService(accounts, config.DataDir);
         var battle = new BattleServer(config, data.DataHash, lobby.ReportGameResult);
         lobby.CreateRoom = battle.CreateRoom;
+        lobby.OnPlayerGatewayDisconnected = battle.OnGatewayDisconnected;
         lobby.GameUdpAddr = config.PublicBattleAddr;
         var gateway = new GatewayService(accounts, lobby, config.BattlePort);
         var http = new HttpApi(accounts, config.AppVersion);

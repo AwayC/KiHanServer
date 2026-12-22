@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using kcp2k;
 using KiHan.Network;
 using KiHan.Network.Battle;
@@ -22,7 +24,7 @@ public sealed class BattleServer : IDisposable
     internal readonly string DataHash;
     private readonly Action<GameResult> _reportResult;
 
-    private readonly KcpServer _kcp;
+    private readonly PollableKcpServer _kcp;
     private readonly ConcurrentQueue<object> _inbox = new ConcurrentQueue<object>();
     private readonly Dictionary<int, Conn> _conns = new Dictionary<int, Conn>();
     private readonly Dictionary<int, BattleRoom> _rooms = new Dictionary<int, BattleRoom>();
@@ -59,7 +61,7 @@ public sealed class BattleServer : IDisposable
         _reportResult = reportResult;
         _roomIds = new RoomIdAllocator(config.DataDir);
         Validator = new ValidationPool(config.EffectiveValidatorThreads, e => _inbox.Enqueue(e));
-        _kcp = new KcpServer(OnConnected, OnData, OnDisconnected, OnError, config.Kcp.ToKcpConfig());
+        _kcp = new PollableKcpServer(OnConnected, OnData, OnDisconnected, OnError, config.Kcp.ToKcpConfig());
         Port = (ushort)config.BattlePort;
     }
 
@@ -90,6 +92,16 @@ public sealed class BattleServer : IDisposable
         return id;
     }
 
+    /// <summary>大厅玩家网关断开 (任意线程)：准备阶段尚未进房时立即中止对应房间</summary>
+    public void OnGatewayDisconnected(uint uid)
+    {
+        Post(() =>
+        {
+            long now = NowMs;
+            foreach (BattleRoom room in _rooms.Values) room.OnPlayerGatewayDisconnected(uid, now);
+        });
+    }
+
     /// <summary>在网络线程上执行 (测试与管理用)</summary>
     public void Post(Action action) => _inbox.Enqueue(action);
 
@@ -103,39 +115,78 @@ public sealed class BattleServer : IDisposable
 
     private void Loop()
     {
+        bool highResTimer = OperatingSystem.IsWindows() && timeBeginPeriod(1) == 0;
         long lastStats = NowMs;
-        while (_running)
+        try
         {
-            try
+            while (_running)
             {
-                DrainInbox();
-                _kcp.TickIncoming();
-                long now = NowMs;
-                foreach (BattleRoom room in _rooms.Values)
+                try
                 {
-                    room.Update(now);
-                    if (room.IsClosed) _closedRooms.Add(room.Id);
-                }
-                foreach (int id in _closedRooms) _rooms.Remove(id);
-                _closedRooms.Clear();
-                CheckConnections(now);
-                _kcp.TickOutgoing();
-                Volatile.Write(ref _roomCount, _rooms.Count);
-                Volatile.Write(ref _connCount, _conns.Count);
+                    DrainInbox();
+                    _kcp.TickIncoming();
+                    long now = NowMs;
+                    foreach (BattleRoom room in _rooms.Values)
+                    {
+                        room.Update(now);
+                        if (room.IsClosed) _closedRooms.Add(room.Id);
+                    }
+                    foreach (int id in _closedRooms) _rooms.Remove(id);
+                    _closedRooms.Clear();
+                    CheckConnections(now);
+                    _kcp.TickOutgoing();
+                    Volatile.Write(ref _roomCount, _rooms.Count);
+                    Volatile.Write(ref _connCount, _conns.Count);
 
-                if (Config.StatsLogIntervalSec > 0 && now - lastStats >= Config.StatsLogIntervalSec * 1000L)
-                {
-                    lastStats = now;
-                    LogStats();
+                    if (Config.StatsLogIntervalSec > 0 && now - lastStats >= Config.StatsLogIntervalSec * 1000L)
+                    {
+                        lastStats = now;
+                        LogStats();
+                    }
                 }
+                catch (Exception e)
+                {
+                    Log.Error("battle", $"网络线程异常: {e}");
+                }
+                if (_inbox.IsEmpty) _kcp.WaitIncoming(1000);
             }
-            catch (Exception e)
-            {
-                Log.Error("battle", $"网络线程异常: {e}");
-            }
-            Thread.Sleep(1);
+        }
+        finally
+        {
+            if (highResTimer) timeEndPeriod(1);
         }
     }
+
+    private sealed class PollableKcpServer : KcpServer
+    {
+        public PollableKcpServer(Action<int> onConnected, Action<int, ArraySegment<byte>, KcpChannel> onData,
+            Action<int> onDisconnected, Action<int, ErrorCode, string> onError, KcpConfig config)
+            : base(onConnected, onData, onDisconnected, onError, config)
+        {
+        }
+
+        public void WaitIncoming(int microSeconds)
+        {
+            Socket s = socket;
+            if (s == null)
+            {
+                Thread.Sleep(1);
+                return;
+            }
+            try
+            {
+                s.Poll(microSeconds, SelectMode.SelectRead);
+            }
+            catch (ObjectDisposedException) { }
+            catch (SocketException) { }
+        }
+    }
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeBeginPeriod(uint uPeriod);
+
+    [DllImport("winmm.dll")]
+    private static extern uint timeEndPeriod(uint uPeriod);
 
     private void DrainInbox()
     {
